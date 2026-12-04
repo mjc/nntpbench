@@ -29,6 +29,7 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::terminator::{
     BoundedResponseLineStatus, DOT_TERMINATOR, ResponseLineStatus, append_dot_terminator,
@@ -85,6 +86,8 @@ pub mod client;
 mod payload;
 pub mod protocol;
 pub mod terminator;
+pub mod tls;
+mod wan_sim;
 pub use payload::PayloadMode;
 
 use article_store::{ArticleStoreKey, open_article_response_into};
@@ -101,6 +104,8 @@ pub use protocol::{
     HeaderIter, HeaderName, Headers, ListGroupRange, ListKind, MessageId, NntpDate, NntpTime,
     Request, RequestKind, RequestLine, StatusCode, Wildmat,
 };
+pub use tls::ClientTlsConfig;
+use wan_sim::{BandwidthBucket, PacedWriter, SessionRng, pacing_chunk_bytes};
 
 pub const CRLF: &[u8] = b"\r\n";
 pub const TERMINATOR: &[u8] = b"\r\n.\r\n";
@@ -628,6 +633,38 @@ pub struct ServerArgs {
     /// Print one machine-readable server manifest on graceful shutdown.
     #[arg(long, default_value_t = false)]
     pub json: bool,
+
+    /// PEM certificate chain path for pure-Rust TLS (rustls + ring).
+    #[arg(long)]
+    pub tls_cert: Option<PathBuf>,
+
+    /// PEM private key path for pure-Rust TLS (rustls + ring).
+    #[arg(long)]
+    pub tls_key: Option<PathBuf>,
+
+    /// Generate an in-memory self-signed localhost TLS certificate.
+    #[arg(long, default_value_t = false)]
+    pub tls_self_signed: bool,
+
+    /// Per-batch response delay in milliseconds before sending response bytes.
+    #[arg(long, default_value_t = 0)]
+    pub latency_ms: u64,
+
+    /// Random additional per-response latency jitter in milliseconds (0..=jitter).
+    #[arg(long, default_value_t = 0)]
+    pub latency_jitter_ms: u64,
+
+    /// Aggregate server egress rate cap in Mbps.
+    #[arg(long)]
+    pub max_mbps: Option<f64>,
+
+    /// Per-connection egress rate cap in Mbps.
+    #[arg(long)]
+    pub per_conn_mbps: Option<f64>,
+
+    /// Probability in 0.0..=1.0 of returning 430 No such article for ARTICLE/BODY/HEAD/STAT.
+    #[arg(long, default_value_t = 0.0)]
+    pub miss_rate: f64,
 }
 
 #[cfg(test)]
@@ -778,15 +815,30 @@ pub async fn run_server(args: ServerArgs) -> io::Result<()> {
     let started = Instant::now();
     let start_cpu_ticks = process_cpu_ticks();
     let json = args.json;
+    wan_sim::validate_wan_args(args.max_mbps, args.per_conn_mbps, args.miss_rate)?;
+    let tls_acceptor = tls::build_server_tls_acceptor(
+        args.listen,
+        args.tls_cert.as_deref(),
+        args.tls_key.as_deref(),
+        args.tls_self_signed,
+    )?;
     let listener = bind_listener(args.listen, args.backlog, args.reuse_port)?;
     let local_addr = listener.local_addr()?;
-    let config = Arc::new(ServerConfig::from_bound_args(args, local_addr));
+    let config = Arc::new(ServerConfig::try_from_bound_args(args, local_addr)?);
     let stats = Arc::new(Stats::new());
     let limiter = Arc::new(Semaphore::new(config.max_connections));
 
     eprintln!(
-        "nntpbench server listening on {local_addr} body_bytes={} article_bytes={} max_connections={}",
-        config.body_bytes, config.article_bytes, config.max_connections
+        "nntpbench server listening on {local_addr} body_bytes={} article_bytes={} max_connections={} tls={} latency_ms={} latency_jitter_ms={} max_mbps={:?} per_conn_mbps={:?} miss_rate={}",
+        config.body_bytes,
+        config.article_bytes,
+        config.max_connections,
+        tls_acceptor.is_some(),
+        config.latency_ms,
+        config.latency_jitter_ms,
+        config.max_mbps,
+        config.per_conn_mbps,
+        config.miss_rate,
     );
 
     if config.stats_interval != Duration::ZERO {
@@ -805,18 +857,41 @@ pub async fn run_server(args: ServerArgs) -> io::Result<()> {
                 stats.accepted_connections.fetch_add(1, Ordering::Relaxed);
                 stats.active_connections.fetch_add(1, Ordering::Relaxed);
 
-                tokio::spawn({
-                    let config = config.clone();
-                    let stats = stats.clone();
-                    async move {
+                let conn_config = config.clone();
+                let conn_stats = stats.clone();
+                if let Some(acceptor) = tls_acceptor.clone() {
+                    tokio::spawn(async move {
                         let _permit = permit;
-                        if let Err(err) = serve_session(stream, peer_addr, config, stats.clone()).await {
-                            stats.errors.fetch_add(1, Ordering::Relaxed);
+                        if let Err(err) = serve_tls_session(
+                            stream,
+                            peer_addr,
+                            acceptor,
+                            conn_config,
+                            conn_stats.clone(),
+                        )
+                        .await
+                        {
+                            conn_stats.errors.fetch_add(1, Ordering::Relaxed);
                             eprintln!("session {peer_addr} error: {err}");
                         }
-                        stats.active_connections.fetch_sub(1, Ordering::Relaxed);
-                    }
-                });
+                        conn_stats
+                            .active_connections
+                            .fetch_sub(1, Ordering::Relaxed);
+                    });
+                } else {
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Err(err) =
+                            serve_session(stream, peer_addr, conn_config, conn_stats.clone()).await
+                        {
+                            conn_stats.errors.fetch_add(1, Ordering::Relaxed);
+                            eprintln!("session {peer_addr} error: {err}");
+                        }
+                        conn_stats
+                            .active_connections
+                            .fetch_sub(1, Ordering::Relaxed);
+                    });
+                }
             }
             shutdown = tokio::signal::ctrl_c() => {
                 shutdown?;
@@ -1071,6 +1146,22 @@ pub struct FetchArgs {
     /// Socket send buffer size in bytes. Use 0 to leave the OS default.
     #[arg(long, default_value_t = DEFAULT_SOCKET_BUFFER)]
     pub socket_send_buffer: usize,
+
+    /// Connect using pure-Rust TLS (rustls + ring).
+    #[arg(long, default_value_t = false)]
+    pub tls: bool,
+
+    /// Skip TLS certificate and hostname verification (for self-signed test servers).
+    #[arg(long, default_value_t = false)]
+    pub tls_insecure: bool,
+
+    /// PEM CA certificate bundle path for verifying the server certificate.
+    #[arg(long)]
+    pub tls_ca: Option<PathBuf>,
+
+    /// Override the TLS server name (SNI and certificate verification name).
+    #[arg(long)]
+    pub tls_server_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1223,18 +1314,25 @@ fn prepare_fetch(args: &FetchArgs) -> Result<PreparedFetch, ClientError> {
 }
 
 async fn connect_fetch_client(args: &FetchArgs) -> Result<ClientConnection, ClientError> {
-    ClientConnection::connect_with_options(
+    let options = ClientOptions {
+        read_buffer_bytes: args.read_buffer_bytes.max(terminator::TERMINATOR_TAIL_SIZE),
+        nodelay: args.nodelay,
+        socket_recv_buffer: args.socket_recv_buffer,
+        socket_send_buffer: args.socket_send_buffer,
+        pipeline_depth: args.pipeline_depth.clamp(1, 4096),
+        ..ClientOptions::default()
+    };
+    if let Some(tls) = tls::build_client_tls_config(
         args.connect,
-        ClientOptions {
-            read_buffer_bytes: args.read_buffer_bytes.max(terminator::TERMINATOR_TAIL_SIZE),
-            nodelay: args.nodelay,
-            socket_recv_buffer: args.socket_recv_buffer,
-            socket_send_buffer: args.socket_send_buffer,
-            pipeline_depth: args.pipeline_depth.clamp(1, 4096),
-            ..ClientOptions::default()
-        },
-    )
-    .await
+        args.tls,
+        args.tls_insecure,
+        args.tls_ca.as_deref(),
+        args.tls_server_name.as_deref(),
+    )? {
+        ClientConnection::connect_tls_with_options(args.connect, options, tls).await
+    } else {
+        ClientConnection::connect_with_options(args.connect, options).await
+    }
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1546,7 +1644,7 @@ fn render_load_manifest(
             "\"csv\":{},\"json\":{},\"stats_interval_secs\":{}",
             "}},",
             "\"workload\":{{\"article_store\":{},\"article_size_bytes\":null,",
-            "\"body_size_bytes\":null,\"tls\":false,\"auth\":false}},",
+            "\"body_size_bytes\":null,\"tls\":{},\"auth\":false}},",
             "\"phases\":{{\"setup_secs\":{:.9},\"measurement_secs\":{:.9},",
             "\"drain_secs\":{:.9},\"total_elapsed_secs\":{:.9}}},",
             "\"results\":{{\"commands\":{},\"article_responses\":{},\"body_responses\":{},",
@@ -1593,6 +1691,7 @@ fn render_load_manifest(
         config.json,
         config.stats_interval.as_secs(),
         json_string(article_store),
+        config.tls.is_some(),
         lifecycle.setup_elapsed.as_secs_f64(),
         lifecycle.measurement_elapsed.as_secs_f64(),
         lifecycle.drain_elapsed.as_secs_f64(),
@@ -1635,7 +1734,9 @@ fn render_server_manifest(
             "\"config\":{{\"listen\":{},\"body_bytes\":{},\"article_bytes\":{},",
             "\"payload_mode\":{},\"article_dir\":{},\"max_connections\":{},\"max_pipeline_depth\":{},",
             "\"stats_interval_secs\":{},\"flush\":{},\"pending_write_bytes\":{},",
-            "\"nodelay\":{},\"socket_recv_buffer\":{},\"socket_send_buffer\":{}}},",
+            "\"nodelay\":{},\"socket_recv_buffer\":{},\"socket_send_buffer\":{},",
+            "\"tls\":{},\"latency_ms\":{},\"latency_jitter_ms\":{},",
+            "\"max_mbps\":{},\"per_conn_mbps\":{},\"miss_rate\":{:.9}}},",
             "\"results\":{{\"accepted_connections\":{},\"refused_connections\":{},",
             "\"active_connections\":{},\"commands\":{},\"pipeline_batches\":{},",
             "\"article_responses\":{},\"body_responses\":{},",
@@ -1668,6 +1769,12 @@ fn render_server_manifest(
         config.nodelay,
         config.socket_recv_buffer,
         config.socket_send_buffer,
+        config.tls_enabled,
+        config.latency_ms,
+        config.latency_jitter_ms,
+        json_option_f64(config.max_mbps),
+        json_option_f64(config.per_conn_mbps),
+        config.miss_rate,
         snapshot.accepted_connections,
         snapshot.refused_connections,
         snapshot.active_connections,
@@ -1725,6 +1832,7 @@ struct LoadConfig {
     csv: bool,
     json: bool,
     stats_interval: Duration,
+    tls: Option<ClientTlsConfig>,
 }
 
 impl LoadConfig {
@@ -1769,6 +1877,13 @@ impl LoadConfig {
             .map(read_segments)
             .transpose()?
             .map(Arc::new);
+        let tls = tls::build_client_tls_config(
+            args.connect,
+            args.tls,
+            args.tls_insecure,
+            args.tls_ca.as_deref(),
+            args.tls_server_name.as_deref(),
+        )?;
 
         Ok(Self {
             connect: args.connect,
@@ -1799,6 +1914,7 @@ impl LoadConfig {
             csv: args.csv,
             json: args.json,
             stats_interval: Duration::from_secs(args.stats_interval_secs),
+            tls,
         })
     }
 
@@ -1834,6 +1950,7 @@ struct LoadSession {
     nodelay: bool,
     socket_recv_buffer: usize,
     socket_send_buffer: usize,
+    tls: Option<ClientTlsConfig>,
 }
 
 #[derive(Debug, Default)]
@@ -1906,6 +2023,7 @@ impl LoadSession {
             nodelay: config.nodelay,
             socket_recv_buffer: config.socket_recv_buffer,
             socket_send_buffer: config.socket_send_buffer,
+            tls: config.tls.clone(),
         }
     }
     fn expected_message_id(
@@ -1957,6 +2075,40 @@ impl LoadSession {
     }
 
     async fn run_inner(self, stats: &Stats, stop: &AtomicBool) -> io::Result<LoadSessionOutcome> {
+        if let Some(tls) = self.tls.clone() {
+            let setup_started = Instant::now();
+            let setup = time::timeout(self.setup_timeout, async {
+                let socket = connect_client_socket(
+                    self.connect,
+                    self.nodelay,
+                    self.socket_recv_buffer,
+                    self.socket_send_buffer,
+                )
+                .await?;
+                let connector = TlsConnector::from(tls.config);
+                let mut stream = connector.connect(tls.server_name, socket).await?;
+                read_greeting(&mut stream).await?;
+                Ok::<_, io::Error>(stream)
+            })
+            .await;
+            let setup_elapsed = setup_started.elapsed();
+            let mut stream = match setup {
+                Ok(stream) => stream?,
+                Err(_) => {
+                    return Ok(LoadSessionOutcome {
+                        setup_elapsed,
+                        timed_out_connections: 1,
+                        ..LoadSessionOutcome::default()
+                    });
+                }
+            };
+            let outcome = self
+                .run_load_loop(&mut stream, stats, stop, setup_elapsed)
+                .await?;
+            let _ = time::timeout(self.drain_timeout, stream.shutdown()).await;
+            return Ok(outcome);
+        }
+
         let setup_started = Instant::now();
         let setup = time::timeout(self.setup_timeout, async {
             let mut stream = connect_client_socket(
@@ -1981,7 +2133,20 @@ impl LoadSession {
                 });
             }
         };
+        self.run_load_loop(&mut stream, stats, stop, setup_elapsed)
+            .await
+    }
 
+    async fn run_load_loop<S>(
+        &self,
+        stream: &mut S,
+        stats: &Stats,
+        stop: &AtomicBool,
+        setup_elapsed: Duration,
+    ) -> io::Result<LoadSessionOutcome>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         let measurement_started = Instant::now();
         let schedule = self
             .offered_rate
@@ -2014,7 +2179,7 @@ impl LoadSession {
                 let batch = time::timeout(
                     self.drain_timeout,
                     self.issue_load_batch(
-                        &mut stream,
+                        stream,
                         &mut request_buffer,
                         issued,
                         self.pipeline_depth,
@@ -2045,7 +2210,7 @@ impl LoadSession {
             let response = time::timeout(
                 self.drain_timeout,
                 response_reader.read_response(
-                    &mut stream,
+                    stream,
                     request_kind,
                     expected_message_id.as_ref().map(MessageId::as_str),
                 ),
@@ -2104,7 +2269,7 @@ impl LoadSession {
                 let batch = time::timeout(
                     self.drain_timeout,
                     self.issue_load_batch(
-                        &mut stream,
+                        stream,
                         &mut request_buffer,
                         issued,
                         self.pipeline_depth - in_flight,
@@ -2134,9 +2299,9 @@ impl LoadSession {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn issue_load_batch(
+    async fn issue_load_batch<S>(
         &self,
-        stream: &mut TcpStream,
+        stream: &mut S,
         buffer: &mut Vec<u8>,
         issued: u64,
         capacity: usize,
@@ -2145,7 +2310,10 @@ impl LoadSession {
         schedule: Option<OfferedLoadSchedule>,
         outcome: &mut LoadSessionOutcome,
         issued_times: &mut VecDeque<Instant>,
-    ) -> io::Result<usize> {
+    ) -> io::Result<usize>
+    where
+        S: AsyncWrite + Unpin,
+    {
         if let Some(schedule) = schedule
             && let Some(delay) = schedule
                 .deadline(issued)
@@ -2182,15 +2350,18 @@ impl LoadSession {
         Ok(filled)
     }
 
-    async fn write_load_batch(
+    async fn write_load_batch<S>(
         &self,
-        stream: &mut TcpStream,
+        stream: &mut S,
         buffer: &mut Vec<u8>,
         issued: u64,
         capacity: usize,
         stats: &Stats,
         stop: &AtomicBool,
-    ) -> io::Result<usize> {
+    ) -> io::Result<usize>
+    where
+        S: AsyncWrite + Unpin,
+    {
         buffer.clear();
         let mut filled = 0;
         while filled < capacity
@@ -2696,6 +2867,12 @@ fn validate_fetch_args(args: &FetchArgs) -> Result<(), ClientError> {
         Request::capabilities_keyword(keyword)
             .map_err(|_| ClientError::InvalidCapabilityKeyword)?;
     }
+    tls::validate_client_tls_args(
+        args.tls,
+        args.tls_insecure,
+        args.tls_ca.as_deref(),
+        args.tls_server_name.as_deref(),
+    )?;
     Ok(())
 }
 
@@ -3398,7 +3575,10 @@ fn optimize_server_socket(stream: &TcpStream, config: &ServerConfig) -> io::Resu
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
-async fn read_greeting(stream: &mut TcpStream) -> io::Result<()> {
+async fn read_greeting<S>(stream: &mut S) -> io::Result<()>
+where
+    S: AsyncRead + Unpin,
+{
     let mut buffer = [0_u8; protocol::MAX_INITIAL_RESPONSE_LINE_BYTES];
     let mut total = 0;
     loop {
@@ -3552,27 +3732,171 @@ mod request_budget_tests {
     }
 }
 
+enum SessionWriter<W> {
+    Direct(W),
+    Paced(Box<PacedWriter<W>>),
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for SessionWriter<W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Direct(writer) => Pin::new(writer).poll_write(cx, buf),
+            Self::Paced(writer) => Pin::new(&mut **writer).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Direct(writer) => Pin::new(writer).poll_write_vectored(cx, bufs),
+            Self::Paced(writer) => Pin::new(&mut **writer).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Direct(writer) => writer.is_write_vectored(),
+            Self::Paced(writer) => writer.is_write_vectored(),
+        }
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Direct(writer) => Pin::new(writer).poll_flush(cx),
+            Self::Paced(writer) => Pin::new(&mut **writer).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Direct(writer) => Pin::new(writer).poll_shutdown(cx),
+            Self::Paced(writer) => Pin::new(&mut **writer).poll_shutdown(cx),
+        }
+    }
+}
+
+fn wrap_session_writer<W>(writer: W, config: &ServerConfig) -> SessionWriter<W> {
+    if config.has_rate_limit() {
+        SessionWriter::Paced(Box::new(PacedWriter::new(
+            writer,
+            config.aggregate_pacer.clone(),
+            config.per_conn_mbps,
+            pacing_chunk_bytes(config.max_mbps, config.per_conn_mbps),
+        )))
+    } else {
+        SessionWriter::Direct(writer)
+    }
+}
+
+trait CorkControl<W> {
+    fn set_cork(&self, writer: &W, cork: bool) -> io::Result<()>;
+}
+
+struct TcpCork;
+
+impl CorkControl<SessionWriter<tokio::net::tcp::WriteHalf<'_>>> for TcpCork {
+    fn set_cork(
+        &self,
+        writer: &SessionWriter<tokio::net::tcp::WriteHalf<'_>>,
+        cork: bool,
+    ) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if let SessionWriter::Direct(writer) = writer {
+            SockRef::from(writer.as_ref()).set_tcp_cork(cork)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (writer, cork);
+        Ok(())
+    }
+}
+
+struct NoopCork;
+
+impl<W> CorkControl<W> for NoopCork {
+    fn set_cork(&self, _writer: &W, _cork: bool) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub async fn serve_session(
-    stream: TcpStream,
+    mut stream: TcpStream,
     peer_addr: SocketAddr,
     config: Arc<ServerConfig>,
     stats: Arc<Stats>,
 ) -> io::Result<()> {
     let mut session_stats = SessionStats::default();
-    let result = serve_session_inner(stream, peer_addr, config, &stats, &mut session_stats).await;
+    let (reader, writer) = stream.split();
+    let writer = wrap_session_writer(writer, &config);
+    let result = serve_session_parts(
+        reader,
+        writer,
+        TcpCork,
+        peer_addr,
+        config,
+        &stats,
+        &mut session_stats,
+    )
+    .await;
+    stats.publish_session_delta(&mut session_stats);
+    result
+}
+
+pub async fn serve_tls_session(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    acceptor: TlsAcceptor,
+    config: Arc<ServerConfig>,
+    stats: Arc<Stats>,
+) -> io::Result<()> {
+    let mut session_stats = SessionStats::default();
+    let result = async {
+        let tls_stream = acceptor.accept(stream).await?;
+        let (reader, writer) = tokio::io::split(tls_stream);
+        let writer = wrap_session_writer(writer, &config);
+        serve_session_parts(
+            reader,
+            writer,
+            NoopCork,
+            peer_addr,
+            config,
+            &stats,
+            &mut session_stats,
+        )
+        .await
+    }
+    .await;
     stats.publish_session_delta(&mut session_stats);
     result
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
-async fn serve_session_inner(
-    mut stream: TcpStream,
+async fn serve_session_parts<R, W, C>(
+    reader: R,
+    mut writer: W,
+    cork_control: C,
     _peer_addr: SocketAddr,
     config: Arc<ServerConfig>,
     stats: &Stats,
     session_stats: &mut SessionStats,
-) -> io::Result<()> {
-    let (reader, mut writer) = stream.split();
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    C: CorkControl<W>,
+{
     let mut reader = BufReader::with_capacity(SERVER_READER_CAPACITY, reader);
     let max_pipeline_depth = config.max_pipeline_depth.min(MAX_SERVER_PIPELINE_DEPTH);
     let mut command_line = [0; MAX_COMMAND_LINE_BYTES];
@@ -3581,6 +3905,7 @@ async fn serve_session_inner(
     let mut pending_write = config.pending_write_pool.acquire();
     let mut article_path = PathBuf::new();
     let mut session_state = SessionState::default();
+    let mut session_rng = config.next_session_rng();
     let mut response_buffer = config.generated_response_buffer_pool.acquire();
     let mut aux_response_buffer = Vec::new();
 
@@ -3599,10 +3924,16 @@ async fn serve_session_inner(
             break;
         }
 
+        if config.has_response_latency() {
+            let delay = session_rng.response_delay(config.latency_ms, config.latency_jitter_ms);
+            if !delay.is_zero() {
+                time::sleep(delay).await;
+            }
+        }
+
         // Keep short response prefixes and tails in the batch's TCP packets.
-        #[cfg(target_os = "linux")]
         if !config.flush {
-            SockRef::from(writer.as_ref()).set_tcp_cork(true)?;
+            cork_control.set_cork(&writer, true)?;
         }
         let should_close = process_command_batch(
             &command_batch,
@@ -3613,14 +3944,14 @@ async fn serve_session_inner(
             &mut pending_write,
             &mut article_path,
             &mut session_state,
+            &mut session_rng,
             &mut response_buffer,
             &mut aux_response_buffer,
         )
         .await?
         .should_close();
-        #[cfg(target_os = "linux")]
         if !config.flush {
-            SockRef::from(writer.as_ref()).set_tcp_cork(false)?;
+            cork_control.set_cork(&writer, false)?;
         }
         stats.publish_session_delta(session_stats);
         if should_close {
@@ -3791,6 +4122,7 @@ async fn process_command_batch<W>(
     pending_write: &mut PendingWrite,
     article_path: &mut PathBuf,
     session_state: &mut SessionState,
+    session_rng: &mut SessionRng,
     response_buffer: &mut Vec<u8>,
     aux_response_buffer: &mut Vec<u8>,
 ) -> io::Result<BatchOutcome>
@@ -3832,6 +4164,7 @@ where
             pending_write,
             article_path,
             session_state,
+            session_rng,
             response_buffer,
             aux_response_buffer,
         )
@@ -3860,6 +4193,7 @@ async fn handle_command<W>(
     pending_write: &mut PendingWrite,
     article_path: &mut PathBuf,
     session_state: &mut SessionState,
+    session_rng: &mut SessionRng,
     response_buffer: &mut Vec<u8>,
     aux_response_buffer: &mut Vec<u8>,
 ) -> io::Result<bool>
@@ -3875,6 +4209,16 @@ where
                 article_selector_error(command, command_lines, session_state, config, true)
             {
                 write_response(writer, pending_write, response, session_stats).await?;
+                return Ok(false);
+            }
+            if config.miss_rate > 0.0 && session_rng.should_miss(config.miss_rate) {
+                write_response(
+                    writer,
+                    pending_write,
+                    b"430 No such article\r\n",
+                    session_stats,
+                )
+                .await?;
                 return Ok(false);
             }
             if config.article_dir.is_some() {
@@ -3952,6 +4296,16 @@ where
                 article_selector_error(command, command_lines, session_state, config, true)
             {
                 write_response(writer, pending_write, response, session_stats).await?;
+                return Ok(false);
+            }
+            if config.miss_rate > 0.0 && session_rng.should_miss(config.miss_rate) {
+                write_response(
+                    writer,
+                    pending_write,
+                    b"430 No such article\r\n",
+                    session_stats,
+                )
+                .await?;
                 return Ok(false);
             }
             if let Some(message_id) =
@@ -4057,6 +4411,16 @@ where
                 write_response(writer, pending_write, response, session_stats).await?;
                 return Ok(false);
             }
+            if config.miss_rate > 0.0 && session_rng.should_miss(config.miss_rate) {
+                write_response(
+                    writer,
+                    pending_write,
+                    b"430 No such article\r\n",
+                    session_stats,
+                )
+                .await?;
+                return Ok(false);
+            }
             if let Some(message_id) =
                 command_lines.and_then(|lines| command_message_id(command, lines))
             {
@@ -4158,6 +4522,16 @@ where
                 article_selector_error(command, command_lines, session_state, config, true)
             {
                 write_response(writer, pending_write, response, session_stats).await?;
+                return Ok(false);
+            }
+            if config.miss_rate > 0.0 && session_rng.should_miss(config.miss_rate) {
+                write_response(
+                    writer,
+                    pending_write,
+                    b"430 No such article\r\n",
+                    session_stats,
+                )
+                .await?;
                 return Ok(false);
             }
             if let Some(message_id) =
@@ -5811,7 +6185,7 @@ async fn write_batched_message_id_article_responses<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    if commands.len() < 2 || config.article_dir.is_some() {
+    if commands.len() < 2 || config.article_dir.is_some() || config.miss_rate > 0.0 {
         return Ok(0);
     }
 
@@ -6328,7 +6702,7 @@ async fn write_file_response_to_async<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    let mut buffer = [0_u8; 64 * 1024];
+    let mut buffer = vec![0_u8; 64 * 1024];
     loop {
         let read = file.read(&mut buffer)?;
         if read == 0 {
@@ -6444,15 +6818,44 @@ pub struct ServerConfig {
     pub nodelay: bool,
     pub socket_recv_buffer: usize,
     pub socket_send_buffer: usize,
+    pub tls_enabled: bool,
+    pub latency_ms: u64,
+    pub latency_jitter_ms: u64,
+    pub max_mbps: Option<f64>,
+    pub per_conn_mbps: Option<f64>,
+    pub miss_rate: f64,
+    aggregate_pacer: Option<Arc<BandwidthBucket>>,
+    session_seed_counter: AtomicU64,
 }
 
 impl ServerConfig {
     pub fn from_args(args: ServerArgs) -> Self {
-        let listen = args.listen;
-        Self::from_bound_args(args, listen)
+        Self::try_from_args(args).expect("invalid server configuration")
     }
 
+    pub fn try_from_args(args: ServerArgs) -> io::Result<Self> {
+        let listen = args.listen;
+        Self::try_from_bound_args(args, listen)
+    }
+
+    #[cfg(test)]
     fn from_bound_args(args: ServerArgs, listen: SocketAddr) -> Self {
+        Self::try_from_bound_args(args, listen).expect("invalid server configuration")
+    }
+
+    fn try_from_bound_args(args: ServerArgs, listen: SocketAddr) -> io::Result<Self> {
+        tls::validate_server_tls_args(
+            args.tls_cert.as_deref(),
+            args.tls_key.as_deref(),
+            args.tls_self_signed,
+        )?;
+        wan_sim::validate_wan_args(args.max_mbps, args.per_conn_mbps, args.miss_rate)?;
+
+        let tls_enabled = args.tls_self_signed || args.tls_cert.is_some();
+        let aggregate_pacer = args
+            .max_mbps
+            .map(|mbps| Arc::new(BandwidthBucket::from_mbps(mbps)));
+
         let body_payload = build_server_payload(args.payload_mode, args.body_bytes);
         let article_payload = build_server_payload(args.payload_mode, args.article_bytes);
         let (body_response, article_response) = match args.payload_mode {
@@ -6474,7 +6877,7 @@ impl ServerConfig {
             },
             None => (None, None),
         };
-        Self {
+        Ok(Self {
             listen,
             body_bytes: args.body_bytes,
             article_bytes: args.article_bytes,
@@ -6506,7 +6909,27 @@ impl ServerConfig {
             nodelay: args.nodelay,
             socket_recv_buffer: args.socket_recv_buffer,
             socket_send_buffer: args.socket_send_buffer,
-        }
+            tls_enabled,
+            latency_ms: args.latency_ms,
+            latency_jitter_ms: args.latency_jitter_ms,
+            max_mbps: args.max_mbps,
+            per_conn_mbps: args.per_conn_mbps,
+            miss_rate: args.miss_rate,
+            aggregate_pacer,
+            session_seed_counter: AtomicU64::new(1),
+        })
+    }
+
+    fn has_response_latency(&self) -> bool {
+        self.latency_ms > 0 || self.latency_jitter_ms > 0
+    }
+
+    fn has_rate_limit(&self) -> bool {
+        self.aggregate_pacer.is_some() || self.per_conn_mbps.is_some()
+    }
+
+    fn next_session_rng(&self) -> SessionRng {
+        SessionRng::new(self.session_seed_counter.fetch_add(1, Ordering::Relaxed))
     }
 
     pub fn head_response(&self) -> &[u8] {
@@ -9196,6 +9619,14 @@ mod tests {
             flush: false,
             pending_write_bytes: DEFAULT_PENDING_WRITE_BYTES,
             json: false,
+            tls_cert: None,
+            tls_key: None,
+            tls_self_signed: false,
+            latency_ms: 0,
+            latency_jitter_ms: 0,
+            max_mbps: None,
+            per_conn_mbps: None,
+            miss_rate: 0.0,
         }
     }
 
@@ -9502,6 +9933,10 @@ mod tests {
             nodelay: true,
             socket_recv_buffer: HIGH_THROUGHPUT_SOCKET_BUFFER,
             socket_send_buffer: HIGH_THROUGHPUT_SOCKET_BUFFER,
+            tls: false,
+            tls_insecure: false,
+            tls_ca: None,
+            tls_server_name: None,
         }
     }
 
@@ -9779,6 +10214,78 @@ mod tests {
 
         assert!(!default.json);
         assert!(enabled.json);
+    }
+
+    #[test]
+    fn server_and_fetch_args_parse_tls_and_wan_flags() {
+        let default_server = ServerArgs::try_parse_from(["server"]).unwrap();
+        assert!(!default_server.tls_self_signed);
+        assert_eq!(default_server.latency_ms, 0);
+        assert_eq!(default_server.latency_jitter_ms, 0);
+        assert_eq!(default_server.max_mbps, None);
+        assert_eq!(default_server.per_conn_mbps, None);
+        assert_eq!(default_server.miss_rate, 0.0);
+
+        let custom_server = ServerArgs::try_parse_from([
+            "server",
+            "--tls-self-signed",
+            "--latency-ms",
+            "130",
+            "--latency-jitter-ms",
+            "15",
+            "--max-mbps",
+            "1000",
+            "--per-conn-mbps",
+            "250",
+            "--miss-rate",
+            "0.05",
+        ])
+        .unwrap();
+        assert!(custom_server.tls_self_signed);
+        assert_eq!(custom_server.latency_ms, 130);
+        assert_eq!(custom_server.latency_jitter_ms, 15);
+        assert_eq!(custom_server.max_mbps, Some(1000.0));
+        assert_eq!(custom_server.per_conn_mbps, Some(250.0));
+        assert_eq!(custom_server.miss_rate, 0.05);
+
+        let config = ServerConfig::try_from_args(custom_server).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&render_server_manifest(
+            &config,
+            Stats::new().snapshot(),
+            Duration::from_secs(1),
+            0.1,
+            1024,
+        ))
+        .unwrap();
+        assert_eq!(manifest["config"]["tls"], true);
+        assert_eq!(manifest["config"]["latency_ms"], 130);
+        assert_eq!(manifest["config"]["latency_jitter_ms"], 15);
+        assert_eq!(manifest["config"]["max_mbps"], 1000.0);
+        assert_eq!(manifest["config"]["per_conn_mbps"], 250.0);
+        assert_eq!(manifest["config"]["miss_rate"], 0.05);
+
+        let fetch = FetchArgs::try_parse_from([
+            "client",
+            "--tls",
+            "--tls-insecure",
+            "--tls-server-name",
+            "news.example.test",
+        ])
+        .unwrap();
+        assert!(fetch.tls);
+        assert!(fetch.tls_insecure);
+        assert_eq!(fetch.tls_server_name.as_deref(), Some("news.example.test"));
+        let load_config = LoadConfig::from_args(fetch).unwrap();
+        let load_manifest: serde_json::Value = serde_json::from_str(&render_load_manifest(
+            &load_config,
+            Stats::new().snapshot(),
+            &LoadSessionOutcome::default(),
+            Duration::from_secs(1),
+            0.1,
+            1024,
+        ))
+        .unwrap();
+        assert_eq!(load_manifest["workload"]["tls"], true);
     }
 
     #[test]
@@ -16692,6 +17199,7 @@ mod tests {
             has_transfer_body: false,
             line_too_long: false,
         };
+        let mut session_rng = SessionRng::new(1);
         let mut response_buffer = Vec::with_capacity(1024);
         let mut aux_response_buffer = Vec::with_capacity(512);
         let err = handle_command(
@@ -16703,6 +17211,7 @@ mod tests {
             &mut pending,
             &mut article_path,
             &mut session_state,
+            &mut session_rng,
             &mut response_buffer,
             &mut aux_response_buffer,
         )

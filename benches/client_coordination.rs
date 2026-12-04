@@ -51,6 +51,14 @@ fn server_args() -> ServerArgs {
         flush: false,
         pending_write_bytes: 8 * 1024,
         json: false,
+        tls_cert: None,
+        tls_key: None,
+        tls_self_signed: false,
+        latency_ms: 0,
+        latency_jitter_ms: 0,
+        max_mbps: None,
+        per_conn_mbps: None,
+        miss_rate: 0.0,
     }
 }
 

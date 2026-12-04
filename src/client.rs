@@ -11,14 +11,15 @@ use std::task::{Context, Poll};
 
 use bytes::{BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsConnector;
 
 use crate::protocol::response_receiver::{self, BufferedResponseReceiver};
 pub use crate::protocol::response_receiver::{
     OwnedArticle, OwnedResponse, bench_streaming_decode_response,
 };
+use crate::tls::ClientTlsConfig;
 
 use crate::protocol::{
     ArticleRef, CapabilityList, Request, ResponseFrame, ResponseFrameParse,
@@ -88,6 +89,18 @@ impl Client {
     ) -> Result<Self, ClientError> {
         Ok(Self {
             connection: ClientConnection::connect_with_options(addr, options).await?,
+            article_validation: options.article_validation,
+        })
+    }
+
+    /// Connect over TLS with explicit socket, buffer, and TLS options.
+    pub async fn connect_tls_with_options(
+        addr: SocketAddr,
+        options: ClientOptions,
+        tls: ClientTlsConfig,
+    ) -> Result<Self, ClientError> {
+        Ok(Self {
+            connection: ClientConnection::connect_tls_with_options(addr, options, tls).await?,
             article_validation: options.article_validation,
         })
     }
@@ -997,6 +1010,34 @@ impl ClientConnection {
         .await?;
         crate::read_greeting(&mut stream).await?;
         let (reader, writer) = stream.into_split();
+        Ok(Self::from_split(reader, writer, options))
+    }
+
+    /// Connect over TLS with explicit socket, buffer, and TLS options.
+    pub async fn connect_tls_with_options(
+        addr: SocketAddr,
+        options: ClientOptions,
+        tls: ClientTlsConfig,
+    ) -> Result<Self, ClientError> {
+        let socket = crate::connect_client_socket(
+            addr,
+            options.nodelay,
+            options.socket_recv_buffer,
+            options.socket_send_buffer,
+        )
+        .await?;
+        let connector = TlsConnector::from(tls.config);
+        let mut stream = connector.connect(tls.server_name, socket).await?;
+        crate::read_greeting(&mut stream).await?;
+        let (reader, writer) = tokio::io::split(stream);
+        Ok(Self::from_split(reader, writer, options))
+    }
+
+    fn from_split<R, W>(reader: R, writer: W, options: ClientOptions) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         let (request_tx, request_rx) = mpsc::channel(options.pipeline_depth.max(1));
         let (inflight_tx, inflight_rx) = mpsc::channel(options.pipeline_depth.max(1));
         let poisoned = Arc::new(Mutex::new(None));
@@ -1024,7 +1065,7 @@ impl ClientConnection {
             Arc::clone(&capability_list),
         ));
 
-        Ok(Self {
+        Self {
             inner: Arc::new(ConnectionHandle {
                 request_tx,
                 poisoned,
@@ -1035,7 +1076,7 @@ impl ClientConnection {
                 writer_task,
                 reader_task,
             }),
-        })
+        }
     }
 
     /// Send an ARTICLE request and return the owned response frame.
@@ -2788,13 +2829,15 @@ enum SharedEngineError {
     ConnectionClosed,
 }
 
-async fn run_writer_task(
-    mut writer: OwnedWriteHalf,
+async fn run_writer_task<W>(
+    mut writer: W,
     mut request_rx: mpsc::Receiver<QueuedRequest>,
     inflight_tx: mpsc::Sender<InFlightRequest>,
     poisoned: Arc<Mutex<Option<SharedEngineError>>>,
     gate: Arc<PipelineGate>,
-) {
+) where
+    W: AsyncWrite + Unpin,
+{
     // One TCP send for a run of small pipelined commands. Each writev otherwise
     // transmits its own loopback segment.
     let mut encode_buf = Vec::with_capacity(1024);
@@ -3452,15 +3495,17 @@ where
     Ok(())
 }
 
-async fn run_reader_task(
-    reader: OwnedReadHalf,
+async fn run_reader_task<R>(
+    reader: R,
     read_chunk_bytes: usize,
     inflight_rx: mpsc::Receiver<InFlightRequest>,
     poisoned: Arc<Mutex<Option<SharedEngineError>>>,
     writer_abort: tokio::task::AbortHandle,
     gate: Arc<PipelineGate>,
     capability_list: Arc<Mutex<Option<CapabilityList>>>,
-) {
+) where
+    R: AsyncRead + Unpin,
+{
     let read_chunk_bytes = read_chunk_bytes.max(1);
     let mut inflight_rx = inflight_rx;
     let mut receiver = BufferedResponseReceiver::new(reader);
