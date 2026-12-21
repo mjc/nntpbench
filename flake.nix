@@ -86,7 +86,6 @@
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             pkgs.coz
             pkgs.heaptrack
-            pkgs.inferno
             pkgs.perf
             pkgs.strace
             pkgs.valgrind
@@ -109,8 +108,10 @@
           echo "  cargo bench --bench server_gungraun"
           echo "  ./scripts/profile-coz.sh"
           echo "  ./scripts/profile.sh"
+          echo "  ./scripts/profile-client-bench.sh"
           echo "  ./scripts/profile-mem.sh"
-          echo "  ./scripts/profile-latency.sh strace"
+          echo "  ./scripts/profile-latency.sh latency"
+          echo "  ./scripts/profile-latency.sh async"
         '';
       };
 

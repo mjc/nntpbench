@@ -56,6 +56,21 @@ fn build_runtime(threads: usize) -> io::Result<Runtime> {
         }
     });
 
+    #[cfg(feature = "tokio-console")]
+    if std::env::var_os("TOKIO_CONSOLE_BIND").is_some()
+        || std::env::var_os("NNTPBENCH_TOKIO_CONSOLE").is_some_and(|value| value != "0")
+    {
+        console_subscriber::init();
+    }
+
+    #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+    let stitch_recorder = hotlap_tokio::TaskStitchRecorder::from_env()?;
+
+    #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+    if let Some(recorder) = &stitch_recorder {
+        recorder.install(&mut builder);
+    }
+
     builder.enable_all().build()
 }
 

@@ -105,22 +105,40 @@ fragmentation/ownership tests in the normal Rust test suite.
 
 ## Profiling
 
-The profiling binaries are built with native CPU and frame pointers:
+Install Hot Lap 0.1.0 with the Tokio console backend enabled:
 
 ```bash
-RUSTFLAGS='-C target-cpu=native -C force-frame-pointers=yes' \
-  nix develop -c cargo build --profile profiling --bin nntpbench
+cargo install hotlap --version 0.1.0 --locked --features tokio-console
 ```
 
-The profiling scripts choose native tooling by platform:
+The profiling scripts use `cargo hotlap` and save timestamped captures beneath
+`target/profiling/hotlap/` by default. Override a capture path with
+`OUTPUT_DIR=...` and the time bound with `PROFILE_SECONDS=...`.
 
-- `./scripts/profile.sh` uses Linux `perf`/Inferno and writes
-  `target/profiling/profile/flamegraph.svg`; on macOS it uses `sample` and
-  writes `target/profiling/profile/sample.txt`.
-- `./scripts/profile-latency.sh` uses Linux `strace` or `perf` off-CPU mode;
-  on macOS it defaults to `sample` and also has a `dtrace` syscall-latency
-  mode when DTrace is permitted by the host.
-- `./scripts/profile-mem.sh` uses Linux `heaptrack` or Valgrind Massif; on
-  macOS it runs with `MallocStackLogging` and captures a live `leaks` report.
+```bash
+./scripts/profile.sh server --listen 127.0.0.1:1199
+./scripts/profile-client-bench.sh sequential_roundtrip::article_64k
+./scripts/profile-mem.sh server --listen 127.0.0.1:1199
+./scripts/profile-latency.sh offcpu server --listen 127.0.0.1:1199
+./scripts/profile-latency.sh async server --listen 127.0.0.1:1199
+hotlap analyze target/profiling/hotlap/<capture> summary --json
+hotlap analyze target/profiling/hotlap/<capture> top --self --limit 10 --json
+```
 
-On macOS, set `PROFILE_SECONDS=<seconds>` to control the sampling window.
+`profile-latency.sh async` collects Tokio task data when built with the
+`tokio-console` feature and `RUSTFLAGS="--cfg tokio_unstable"`. Hot Lap sets
+`TOKIO_CONSOLE_BIND` automatically for launched captures; set
+`NNTPBENCH_TOKIO_CONSOLE=1` to start the console subscriber manually. Hot Lap
+sets `HOTLAP_STITCH_LOG` for stitched macOS CPU captures when requested;
+the `hotlap-tokio` Cargo feature and the same `tokio_unstable` cfg are required.
+
+For example, start the instrumented server with:
+
+```bash
+RUSTFLAGS="--cfg tokio_unstable" cargo run --profile profiling \
+  --features tokio-console,hotlap-tokio -- server --listen 127.0.0.1:1199
+```
+
+Then profile task activity using `hotlap async --async-backend tokio-console`
+or, on macOS, collect worker threads and task stitching together with
+`hotlap async --with-os-threads`.
