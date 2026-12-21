@@ -2306,20 +2306,30 @@ impl LoadSession {
             let command_id = self.next_id.wrapping_add(received);
             let request_kind = request_kind_for_client_command(command_id, self.command_mix);
             let expected_message_id = self.expected_message_id(command_id, received)?;
-            let response = await_with_reusable_timeout(
-                &mut timeout_sleep,
-                self.drain_timeout,
-                response_reader.read_response(
-                    stream,
-                    request_kind,
-                    expected_message_id.as_ref().map(MessageId::as_str),
-                ),
-            )
-            .await;
-            let response_len = match response {
-                Ok(result) => result?,
-                Err(()) => {
-                    return Ok(self.timeout_outcome(outcome, measurement_started, in_flight));
+            let mut active = ActiveLoadResponse::default();
+            let response_len = if let Some(frame_len) = response_reader.advance_response(
+                &mut active,
+                request_kind,
+                expected_message_id.as_ref().map(MessageId::as_str),
+            )? {
+                frame_len
+            } else {
+                match await_with_reusable_timeout(
+                    &mut timeout_sleep,
+                    self.drain_timeout,
+                    response_reader.finish_response(
+                        stream,
+                        &mut active,
+                        request_kind,
+                        expected_message_id.as_ref().map(MessageId::as_str),
+                    ),
+                )
+                .await
+                {
+                    Ok(result) => result?,
+                    Err(()) => {
+                        return Ok(self.timeout_outcome(outcome, measurement_started, in_flight));
+                    }
                 }
             };
             let was_draining = stop.load(Ordering::Acquire);
@@ -2423,8 +2433,8 @@ impl LoadSession {
 
             let can_issue = self.can_issue_more(issued, stats, stop);
             if can_issue && in_flight < self.pipeline_depth {
-                let now = Instant::now();
-                let due = schedule.due_count(now).saturating_sub(issued);
+                let issue_started = Instant::now();
+                let due = schedule.due_count(issue_started).saturating_sub(issued);
                 if due > 0 {
                     let capacity = usize::try_from(due)
                         .unwrap_or(usize::MAX)
@@ -2452,14 +2462,15 @@ impl LoadSession {
                     };
                     if filled > 0 {
                         let actual_issue = Instant::now();
+                        let miss_threshold = schedule.interval.min(self.latency_precision);
                         for index in 0..filled {
                             let request_index = issued.saturating_add(index as u64);
                             let deadline = schedule.deadline(request_index);
-                            let delay = actual_issue.saturating_duration_since(deadline);
+                            let delay = issue_started.saturating_duration_since(deadline);
                             outcome.scheduled_requests =
                                 outcome.scheduled_requests.saturating_add(1);
                             outcome.issued_requests = outcome.issued_requests.saturating_add(1);
-                            if !delay.is_zero() {
+                            if delay >= miss_threshold {
                                 outcome.missed_issue_deadlines =
                                     outcome.missed_issue_deadlines.saturating_add(1);
                             }
@@ -2738,14 +2749,24 @@ impl LoadResponseReader {
         R: AsyncRead + Unpin,
     {
         let mut active = ActiveLoadResponse::default();
+        if let Some(frame_len) = self.advance_response(&mut active, kind, expected_message_id)? {
+            return Ok(frame_len);
+        }
+        self.finish_response(stream, &mut active, kind, expected_message_id)
+            .await
+    }
 
+    async fn finish_response<R>(
+        &mut self,
+        stream: &mut R,
+        active: &mut ActiveLoadResponse,
+        kind: RequestKind,
+        expected_message_id: Option<&str>,
+    ) -> io::Result<usize>
+    where
+        R: AsyncRead + Unpin,
+    {
         loop {
-            if let Some(frame_len) =
-                self.advance_response(&mut active, kind, expected_message_id)?
-            {
-                return Ok(frame_len);
-            }
-
             self.compact_if_needed();
             let read =
                 read_into_load_buffer(stream, &mut self.buffer, self.read_buffer_bytes).await?;
@@ -2754,6 +2775,9 @@ impl LoadResponseReader {
                     io::ErrorKind::UnexpectedEof,
                     "server closed before completing response",
                 ));
+            }
+            if let Some(frame_len) = self.advance_response(active, kind, expected_message_id)? {
+                return Ok(frame_len);
             }
         }
     }
@@ -4834,9 +4858,16 @@ where
                     .await?;
                     return Ok(false);
                 }
-                let response =
-                    build_message_id_body_response_into(response_buffer, &message_id, config);
-                write_response(writer, pending_write, response, session_stats).await?;
+                write_body_response_vectored(
+                    writer,
+                    pending_write,
+                    response_buffer,
+                    0,
+                    message_id.as_str(),
+                    config,
+                    session_stats,
+                )
+                .await?;
                 return Ok(false);
             }
             let article_id = command
@@ -4884,9 +4915,19 @@ where
                     session_state.current_article = Some(article_id);
                     return Ok(false);
                 }
-                let response =
-                    build_selected_body_response_into(response_buffer, article_id, config);
-                write_response(writer, pending_write, response, session_stats).await?;
+                let mut message_id = arrayvec::ArrayString::<64>::new();
+                write!(&mut message_id, "<article.{article_id}@nntpbench.local>")
+                    .expect("write to ArrayString cannot fail");
+                write_body_response_vectored(
+                    writer,
+                    pending_write,
+                    response_buffer,
+                    article_id,
+                    &message_id,
+                    config,
+                    session_stats,
+                )
+                .await?;
             }
             session_state.current_article = Some(article_id);
             Ok(false)
@@ -5701,6 +5742,17 @@ fn build_message_id_body_response_into<'a>(
     build_body_response_into(buffer, 0, message_id.as_str(), config)
 }
 
+fn build_body_response_header_into<'a>(
+    buffer: &'a mut Vec<u8>,
+    article_id: u64,
+    message_id: &str,
+) -> &'a [u8] {
+    buffer.clear();
+    write!(buffer, "222 {article_id} {message_id} body follows\r\n")
+        .expect("write to Vec cannot fail");
+    buffer.as_slice()
+}
+
 fn build_body_response_into<'a>(
     buffer: &'a mut Vec<u8>,
     article_id: u64,
@@ -6405,6 +6457,40 @@ where
     }
 
     pending_write.write_with_response(writer, response).await
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+async fn write_body_response_vectored<W>(
+    writer: &mut W,
+    pending_write: &mut PendingWrite,
+    response_buffer: &mut Vec<u8>,
+    article_id: u64,
+    message_id: &str,
+    config: &ServerConfig,
+    session_stats: &mut SessionStats,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let header = build_body_response_header_into(response_buffer, article_id, message_id);
+    let payload = config.body_payload_for_header(header.len());
+    let total_len = header.len() + payload.len() + DOT_TERMINATOR.len();
+    session_stats.bytes_sent += total_len as u64;
+
+    if total_len <= 4096 {
+        pending_write.push(writer, header).await?;
+        pending_write.push(writer, payload).await?;
+        pending_write.push(writer, DOT_TERMINATOR).await?;
+        return Ok(());
+    }
+
+    pending_write.flush(writer).await?;
+    let mut slices = [
+        IoSlice::new(header),
+        IoSlice::new(payload),
+        IoSlice::new(DOT_TERMINATOR),
+    ];
+    write_all_vectored(writer, &mut slices).await
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -22016,5 +22102,40 @@ mod tests {
                 .unwrap()
                 < Duration::from_millis(25)
         );
+    }
+
+    #[tokio::test]
+    async fn vectored_body_response_matches_buffered_builder_for_small_and_large_bodies() {
+        let message_id = MessageId::from_borrowed("<body.vectored@nntpbench.local>").unwrap();
+        for body_bytes in [64, 16_384] {
+            let mut args = test_args();
+            args.body_bytes = body_bytes;
+            let config = ServerConfig::from_args(args);
+
+            let mut expected_buf = Vec::new();
+            let expected =
+                build_message_id_body_response_into(&mut expected_buf, &message_id, &config)
+                    .to_vec();
+
+            let mut actual = Vec::new();
+            let mut pending = PendingWrite::new(65_536);
+            let mut response_buf = Vec::new();
+            let mut session_stats = SessionStats::default();
+            write_body_response_vectored(
+                &mut actual,
+                &mut pending,
+                &mut response_buf,
+                0,
+                message_id.as_str(),
+                &config,
+                &mut session_stats,
+            )
+            .await
+            .unwrap();
+            pending.flush(&mut actual).await.unwrap();
+
+            assert_eq!(actual, expected);
+            assert_eq!(session_stats.bytes_sent, expected.len() as u64);
+        }
     }
 }

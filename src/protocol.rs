@@ -1646,13 +1646,16 @@ impl<'a> MessageId<'a> {
 pub struct InvalidMessageId;
 
 fn validate_message_id(value: &str) -> Result<(), InvalidMessageId> {
-    if !(3..=250).contains(&value.len()) || !value.starts_with('<') || !value.ends_with('>') {
+    validate_message_id_bytes(value.as_bytes())
+}
+
+fn validate_message_id_bytes(value: &[u8]) -> Result<(), InvalidMessageId> {
+    if !(3..=250).contains(&value.len()) || value[0] != b'<' || value[value.len() - 1] != b'>' {
         return Err(InvalidMessageId);
     }
-    let inner = &value[1..value.len() - 1];
-    if inner
-        .bytes()
-        .any(|byte| !matches!(byte, 0x21..=0x3d | 0x3f..=0x7e))
+    if value[1..value.len() - 1]
+        .iter()
+        .any(|&byte| !matches!(byte, 0x21..=0x3d | 0x3f..=0x7e))
     {
         return Err(InvalidMessageId);
     }
@@ -2911,8 +2914,7 @@ fn parse_response_initial_article(line: &[u8]) -> Option<ResponseInitialArticle>
     let message_id_start = number_end + 1;
     let message_id_end = memchr::memchr(b' ', &content[message_id_start..])
         .map_or(content.len(), |offset| message_id_start + offset);
-    let message_id = std::str::from_utf8(&content[message_id_start..message_id_end]).ok()?;
-    MessageId::from_borrowed(message_id).ok()?;
+    validate_message_id_bytes(&content[message_id_start..message_id_end]).ok()?;
     if !validate_optional_trailing_comment(&content[message_id_end..]) {
         return None;
     }
@@ -2938,9 +2940,7 @@ fn validate_message_id_response_argument(value: &[u8]) -> bool {
         return false;
     };
 
-    std::str::from_utf8(tokens[0])
-        .ok()
-        .is_some_and(|message_id| MessageId::from_borrowed(message_id).is_ok())
+    validate_message_id_bytes(tokens[0]).is_ok()
         && validate_optional_trailing_comment(trailing_text)
 }
 
