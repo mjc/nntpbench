@@ -12,28 +12,6 @@ fn first_match(block: &[u8]) -> Option<usize> {
         .position(|bytes| bytes == TERMINATOR)
 }
 
-#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-#[inline(always)]
-fn find_repeat<const WIDTH: usize, const FIRST: usize, const BYTE: u8>(
-    data: &[u8],
-) -> Option<usize> {
-    let mut offset = 0;
-    while data.len() - offset >= WIDTH + 4 {
-        let block = &data[offset..offset + WIDTH + 4];
-        let mut possible = false;
-        for lane in 0..WIDTH {
-            possible |= (block[lane + FIRST] == BYTE) & (block[lane + FIRST + 3] == BYTE);
-        }
-        if possible && let Some(lane) = first_match(block) {
-            return Some(offset + lane);
-        }
-        offset += WIDTH;
-    }
-    TERMINATOR_FINDER
-        .find(&data[offset..])
-        .map(|start| offset + start)
-}
-
 #[cfg(any(target_arch = "aarch64", target_feature = "avx512bw"))]
 #[inline(always)]
 fn find_or<const WIDTH: usize, const FIRST: usize, const BYTE: u8>(
@@ -95,29 +73,31 @@ pub(super) fn find(data: &[u8]) -> Option<usize> {
         not(target_feature = "avx512bw")
     ))]
     {
-        find_avx2(data)
+        // SAFETY: `target_feature = "avx2"` is enabled at compile time.
+        unsafe { find_avx2(data) }
     }
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     {
-        find_repeat::<128, 0, b'\r'>(data)
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: `is_x86_feature_detected!("avx2")` verified AVX2 support.
+            unsafe { find_avx2(data) }
+        } else {
+            TERMINATOR_FINDER.find(data)
+        }
     }
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx2",
-    not(target_feature = "avx512bw")
-))]
-#[inline(always)]
-fn find_avx2(mut data: &[u8]) -> Option<usize> {
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx512bw")))]
+#[target_feature(enable = "avx2")]
+unsafe fn find_avx2(mut data: &[u8]) -> Option<usize> {
     use core::arch::x86_64::{
         _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
         _mm256_set1_epi8,
     };
     let original_len = data.len();
     while data.len() >= 128 {
-        // AVX2 is selected at compilation. The length check covers all four
-        // unaligned loads; the input slice contains initialized bytes.
+        // SAFETY: Caller guarantees AVX2 support, and `data.len() >= 128`
+        // covers all four unaligned 32-byte loads from initialized bytes.
         let mask = unsafe {
             let needle = _mm256_set1_epi8(b'\r' as i8);
             let ptr = data.as_ptr();

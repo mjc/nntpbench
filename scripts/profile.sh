@@ -48,6 +48,7 @@ fi
 if [[ $# -eq 0 ]]; then
     set -- server
 fi
-exec cargo hotlap --profile profiling cpu --json --duration-secs "$SECONDS" \
+export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native -C force-frame-pointers=yes}"
+exec cargo hotlap --profile profiling cpu --json \
     --event "$EVENT" --frequency "$FREQUENCY" --call-graph "$CALL_GRAPH" \
     --out "$OUT" -- "$@"

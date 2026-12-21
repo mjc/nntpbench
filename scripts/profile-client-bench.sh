@@ -12,6 +12,7 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
 fi
 
 OUT="${OUTPUT_DIR:-$PROJECT_DIR/target/profiling/hotlap/client-roundtrip-$(date +%Y%m%d-%H%M%S)}"
+export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native -C force-frame-pointers=yes}"
 exec cargo hotlap --profile profiling --bench client_roundtrip cpu --json \
     --event "${PROFILE_EVENT:-cpu-clock}" --frequency "${PROFILE_FREQ:-997}" \
     --call-graph "${PROFILE_CALL_GRAPH:-dwarf}" --out "$OUT" -- "$@"

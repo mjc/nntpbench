@@ -25,8 +25,30 @@ enum Command {
     Server(ServerArgs),
 }
 
+#[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+static HOTLAP_TOKIO_RECORDER: std::sync::OnceLock<Option<hotlap_tokio::TaskStitchRecorder>> =
+    std::sync::OnceLock::new();
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+struct HotlapFlushGuard;
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+impl Drop for HotlapFlushGuard {
+    fn drop(&mut self) {
+        flush_hotlap_tokio();
+    }
+}
+
+fn flush_hotlap_tokio() {
+    #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+    if let Some(Some(recorder)) = HOTLAP_TOKIO_RECORDER.get() {
+        recorder.flush();
+    }
+}
+
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn main() -> io::Result<()> {
+    let _hotlap_flush_guard = HotlapFlushGuard;
     let args = Args::parse();
 
     match args.command {
@@ -64,10 +86,15 @@ fn build_runtime(threads: usize) -> io::Result<Runtime> {
     }
 
     #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
-    let stitch_recorder = hotlap_tokio::TaskStitchRecorder::from_env()?;
-
-    #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
-    if let Some(recorder) = &stitch_recorder {
+    if let Some(recorder) =
+        HOTLAP_TOKIO_RECORDER.get_or_init(|| match hotlap_tokio::TaskStitchRecorder::from_env() {
+            Ok(recorder) => recorder,
+            Err(error) => {
+                eprintln!("cannot initialize hotlap-tokio recorder: {error}");
+                None
+            }
+        })
+    {
         recorder.install(&mut builder);
     }
 
@@ -158,5 +185,10 @@ mod tests {
             help.contains("Send one NNTP request") && !help.contains("raw NNTP request probe"),
             "help text should describe client and fetch without contradicting capability preflight behavior"
         );
+    }
+
+    #[test]
+    fn flush_hotlap_tokio_is_callable_without_recorder() {
+        flush_hotlap_tokio();
     }
 }

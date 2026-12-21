@@ -1999,6 +1999,22 @@ impl LoadSessionOutcome {
     }
 }
 
+/// Poll `future` once immediately before arming a `tokio::time::Sleep` timer so
+/// operations satisfied by already-buffered bytes or non-blocking socket writes
+/// avoid timer-wheel churn while preserving timeout semantics whenever I/O parks.
+async fn await_with_timeout<F: Future>(
+    duration: Duration,
+    future: F,
+) -> Result<F::Output, time::error::Elapsed> {
+    let mut future = std::pin::pin!(future);
+    if let std::task::Poll::Ready(output) =
+        poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx))).await
+    {
+        return Ok(output);
+    }
+    time::timeout(duration, future).await
+}
+
 impl LoadSession {
     fn new(config: &LoadConfig, global_index: usize, start_id: u64, requests: Option<u64>) -> Self {
         Self {
@@ -2176,7 +2192,7 @@ impl LoadSession {
         let mut session_stats = SessionStats::default();
         loop {
             if in_flight == 0 {
-                let batch = time::timeout(
+                let batch = await_with_timeout(
                     self.drain_timeout,
                     self.issue_load_batch(
                         stream,
@@ -2207,7 +2223,7 @@ impl LoadSession {
             let command_id = self.next_id.wrapping_add(received);
             let request_kind = request_kind_for_client_command(command_id, self.command_mix);
             let expected_message_id = self.expected_message_id(command_id, received)?;
-            let response = time::timeout(
+            let response = await_with_timeout(
                 self.drain_timeout,
                 response_reader.read_response(
                     stream,
@@ -2266,7 +2282,7 @@ impl LoadSession {
             }
 
             if in_flight <= self.pipeline_depth / 2 {
-                let batch = time::timeout(
+                let batch = await_with_timeout(
                     self.drain_timeout,
                     self.issue_load_batch(
                         stream,
@@ -2396,7 +2412,7 @@ impl LoadSession {
         }
 
         if filled != 0 {
-            time::timeout(self.drain_timeout, stream.write_all(buffer))
+            await_with_timeout(self.drain_timeout, stream.write_all(buffer))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "load write timed out"))??;
             stats.pipeline_batches.fetch_add(1, Ordering::Relaxed);
@@ -21673,5 +21689,31 @@ mod tests {
             final_snapshot.bytes_sent,
             (GREETING.len() + response.len()) as u64
         );
+    }
+
+    #[tokio::test]
+    async fn await_with_timeout_completes_ready_and_pending_futures_and_enforces_deadline() {
+        let ready = await_with_timeout(Duration::from_secs(1), async { 42 }).await;
+        assert_eq!(ready, Ok(42));
+
+        let mut polled_once = false;
+        let deferred = await_with_timeout(
+            Duration::from_secs(1),
+            poll_fn(|cx| {
+                if polled_once {
+                    std::task::Poll::Ready(99)
+                } else {
+                    polled_once = true;
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+            }),
+        )
+        .await;
+        assert_eq!(deferred, Ok(99));
+
+        let expired =
+            await_with_timeout(Duration::from_millis(10), std::future::pending::<()>()).await;
+        assert!(expired.is_err());
     }
 }

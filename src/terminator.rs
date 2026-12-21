@@ -5,11 +5,11 @@ use std::sync::LazyLock;
 #[cfg(test)]
 pub(crate) mod proxy_tests;
 
-#[cfg(any(
-    target_arch = "aarch64",
-    all(target_arch = "x86_64", target_feature = "avx2")
-))]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod vector_scanner;
+
+static CRLF_FINDER: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(crate::CRLF));
 
 static TERMINATOR_FINDER: LazyLock<memchr::memmem::Finder<'static>> =
     LazyLock::new(|| memchr::memmem::Finder::new(crate::TERMINATOR));
@@ -157,7 +157,9 @@ pub fn strip_complete_crlf_line(line: &[u8]) -> Option<&[u8]> {
 #[must_use]
 pub fn find_crlf_line_end(data: &[u8], start: usize) -> Option<usize> {
     let slice = data.get(start..)?;
-    memchr::memmem::find(slice, crate::CRLF).map(|relative| start + relative + crate::CRLF.len())
+    CRLF_FINDER
+        .find(slice)
+        .map(|relative| start + relative + crate::CRLF.len())
 }
 
 /// Return the byte position before a complete strict CRLF line terminator.
@@ -433,17 +435,11 @@ fn detect_streaming_terminator(tail: &MultilineTerminatorDetector, chunk: &[u8])
 /// Returns the position after the terminator, or None if not found.
 #[inline]
 fn find_streaming_terminator_end(data: &[u8]) -> Option<usize> {
-    // Generic x86 keeps memchr's runtime dispatch. Native ARM64 and AVX2
-    // builds use the fixed-pattern vector scanner from nntp-proxy.
-    #[cfg(any(
-        target_arch = "aarch64",
-        all(target_arch = "x86_64", target_feature = "avx2")
-    ))]
+    // Native ARM64 and x86_64 (compile-time or runtime AVX2) use the
+    // fixed-pattern vector scanner from nntp-proxy; other targets use memchr.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let start = vector_scanner::find(data);
-    #[cfg(not(any(
-        target_arch = "aarch64",
-        all(target_arch = "x86_64", target_feature = "avx2")
-    )))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let start = TERMINATOR_FINDER.find(data);
 
     start.map(|start| start + crate::TERMINATOR.len())

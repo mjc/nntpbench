@@ -25,4 +25,5 @@ fi
 if [[ $# -eq 0 ]]; then
     set -- server
 fi
+export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native -C force-frame-pointers=yes}"
 exec cargo hotlap --profile profiling memory --json --out "$OUT" -- "$@"

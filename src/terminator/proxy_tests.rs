@@ -16,10 +16,7 @@ fn check(data: &[u8]) {
         expected,
         "streaming input: {data:?}"
     );
-    #[cfg(any(
-        target_arch = "aarch64",
-        all(target_arch = "x86_64", target_feature = "avx2")
-    ))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     assert_eq!(
         vector_scanner::find(data).map(|start| start + TERMINATOR.len()),
         expected,
