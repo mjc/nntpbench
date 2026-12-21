@@ -29,6 +29,8 @@ const TLS_RX_CAPACITY: usize = 256 * 1024;
 const TLS_TX_CAPACITY: usize = 256 * 1024;
 const MAX_TLS_PLAINTEXT_RECORD: usize = 16 * 1024;
 const MAX_TLS_RECORD_OVERHEAD: usize = 64;
+const TLS_TX_INITIAL_CAPACITY: usize =
+    TLS_TX_CAPACITY + (TLS_TX_CAPACITY / MAX_TLS_PLAINTEXT_RECORD + 2) * MAX_TLS_RECORD_OVERHEAD;
 const MAX_HANDSHAKE_RX_BYTES: usize = 128 * 1024;
 const RX_COMPACT_HEADROOM: usize = 32 * 1024;
 
@@ -110,6 +112,7 @@ pub struct UnbufferedTlsStream<C> {
     plain_pos: usize,
     tx_buf: Vec<u8>,
     tx_pos: usize,
+    tx_len: usize,
     peer_closed: bool,
     sent_close_notify: bool,
 }
@@ -123,8 +126,9 @@ impl<C: UnbufferedTlsConn> UnbufferedTlsStream<C> {
             rx_pos: 0,
             plain_buf: Vec::new(),
             plain_pos: 0,
-            tx_buf: Vec::with_capacity(TLS_TX_CAPACITY + MAX_TLS_RECORD_OVERHEAD),
+            tx_buf: vec![0_u8; TLS_TX_INITIAL_CAPACITY],
             tx_pos: 0,
+            tx_len: 0,
             peer_closed: false,
             sent_close_notify: false,
         }
@@ -171,8 +175,8 @@ impl<C: UnbufferedTlsConn> UnbufferedTlsStream<C> {
     }
 
     fn poll_flush_tx(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.tx_pos < self.tx_buf.len() {
-            match Pin::new(&mut self.io).poll_write(cx, &self.tx_buf[self.tx_pos..]) {
+        while self.tx_pos < self.tx_len {
+            match Pin::new(&mut self.io).poll_write(cx, &self.tx_buf[self.tx_pos..self.tx_len]) {
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -186,14 +190,14 @@ impl<C: UnbufferedTlsConn> UnbufferedTlsStream<C> {
                 Poll::Pending => return Poll::Pending,
             }
         }
-        self.tx_buf.clear();
+        self.tx_len = 0;
         self.tx_pos = 0;
         Poll::Ready(Ok(()))
     }
 
     fn try_write_tx_once(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        while self.tx_pos < self.tx_buf.len() {
-            match Pin::new(&mut self.io).poll_write(cx, &self.tx_buf[self.tx_pos..]) {
+        while self.tx_pos < self.tx_len {
+            match Pin::new(&mut self.io).poll_write(cx, &self.tx_buf[self.tx_pos..self.tx_len]) {
                 Poll::Ready(Ok(0)) => {
                     return Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -207,15 +211,17 @@ impl<C: UnbufferedTlsConn> UnbufferedTlsStream<C> {
                 Poll::Pending => return Ok(()),
             }
         }
-        self.tx_buf.clear();
+        self.tx_len = 0;
         self.tx_pos = 0;
         Ok(())
     }
 
     async fn flush_tx_async(&mut self) -> io::Result<()> {
-        if self.tx_pos < self.tx_buf.len() {
-            self.io.write_all(&self.tx_buf[self.tx_pos..]).await?;
-            self.tx_buf.clear();
+        if self.tx_pos < self.tx_len {
+            self.io
+                .write_all(&self.tx_buf[self.tx_pos..self.tx_len])
+                .await?;
+            self.tx_len = 0;
             self.tx_pos = 0;
         }
         Ok(())
@@ -233,7 +239,7 @@ impl<C: UnbufferedTlsConn> UnbufferedTlsStream<C> {
                 let mut total_discard = discard;
                 match state {
                     Ok(ConnectionState::EncodeTlsData(mut enc)) => {
-                        encode_into_vec(&mut enc, &mut self.tx_buf)?;
+                        encode_into_tx(&mut enc, &mut self.tx_buf, &mut self.tx_len)?;
                     }
                     Ok(ConnectionState::TransmitTlsData(_)) => {
                         need_transmit = true;
@@ -336,79 +342,83 @@ impl<C: UnbufferedTlsConn> UnbufferedTlsStream<C> {
     }
 }
 
-fn encode_into_vec<Data>(enc: &mut EncodeTlsData<'_, Data>, dst: &mut Vec<u8>) -> io::Result<()> {
-    let base = dst.len();
-    dst.resize(base + 4096, 0);
+fn ensure_tx_tail(dst: &mut Vec<u8>, len: usize, needed: usize) {
+    let required = len + needed;
+    if dst.len() < required {
+        dst.resize(required, 0);
+    }
+}
+
+fn encode_into_tx<Data>(
+    enc: &mut EncodeTlsData<'_, Data>,
+    dst: &mut Vec<u8>,
+    tx_len: &mut usize,
+) -> io::Result<()> {
+    let base = *tx_len;
+    ensure_tx_tail(dst, base, 4096);
     match enc.encode(&mut dst[base..]) {
         Ok(written) => {
-            dst.truncate(base + written);
+            *tx_len = base + written;
             Ok(())
         }
         Err(EncodeError::InsufficientSize(InsufficientSizeError { required_size })) => {
-            dst.resize(base + required_size, 0);
+            ensure_tx_tail(dst, base, required_size);
             let written = enc
                 .encode(&mut dst[base..])
                 .map_err(|err| io::Error::other(format!("TLS encode failed: {err}")))?;
-            dst.truncate(base + written);
+            *tx_len = base + written;
             Ok(())
         }
-        Err(err) => {
-            dst.truncate(base);
-            Err(io::Error::other(format!("TLS encode failed: {err}")))
-        }
+        Err(err) => Err(io::Error::other(format!("TLS encode failed: {err}"))),
     }
 }
 
-fn encrypt_into_vec<Data>(
+fn encrypt_into_tx<Data>(
     wt: &mut WriteTraffic<'_, Data>,
     plaintext: &[u8],
     dst: &mut Vec<u8>,
+    tx_len: &mut usize,
 ) -> io::Result<()> {
-    let base = dst.len();
-    dst.resize(base + plaintext.len() + MAX_TLS_RECORD_OVERHEAD, 0);
+    let base = *tx_len;
+    ensure_tx_tail(dst, base, plaintext.len() + MAX_TLS_RECORD_OVERHEAD);
     match wt.encrypt(plaintext, &mut dst[base..]) {
         Ok(written) => {
-            dst.truncate(base + written);
+            *tx_len = base + written;
             Ok(())
         }
         Err(EncryptError::InsufficientSize(InsufficientSizeError { required_size })) => {
-            dst.resize(base + required_size, 0);
+            ensure_tx_tail(dst, base, required_size);
             let written = wt
                 .encrypt(plaintext, &mut dst[base..])
                 .map_err(|err| io::Error::other(format!("TLS encrypt failed: {err}")))?;
-            dst.truncate(base + written);
+            *tx_len = base + written;
             Ok(())
         }
-        Err(err) => {
-            dst.truncate(base);
-            Err(io::Error::other(format!("TLS encrypt failed: {err}")))
-        }
+        Err(err) => Err(io::Error::other(format!("TLS encrypt failed: {err}"))),
     }
 }
 
-fn queue_close_notify_into_vec<Data>(
+fn queue_close_notify_into_tx<Data>(
     wt: &mut WriteTraffic<'_, Data>,
     dst: &mut Vec<u8>,
+    tx_len: &mut usize,
 ) -> io::Result<()> {
-    let base = dst.len();
-    dst.resize(base + 128, 0);
+    let base = *tx_len;
+    ensure_tx_tail(dst, base, 128);
     match wt.queue_close_notify(&mut dst[base..]) {
         Ok(written) => {
-            dst.truncate(base + written);
+            *tx_len = base + written;
             Ok(())
         }
         Err(EncryptError::InsufficientSize(InsufficientSizeError { required_size })) => {
-            dst.resize(base + required_size, 0);
+            ensure_tx_tail(dst, base, required_size);
             let written = wt
                 .queue_close_notify(&mut dst[base..])
                 .map_err(|err| io::Error::other(format!("TLS close_notify failed: {err}")))?;
-            dst.truncate(base + written);
+            *tx_len = base + written;
             Ok(())
         }
-        Err(err) => {
-            dst.truncate(base);
-            Err(io::Error::other(format!("TLS close_notify failed: {err}")))
-        }
+        Err(err) => Err(io::Error::other(format!("TLS close_notify failed: {err}"))),
     }
 }
 
@@ -419,7 +429,7 @@ impl<C: UnbufferedTlsConn + Unpin> AsyncRead for UnbufferedTlsStream<C> {
         dst: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.tx_pos < this.tx_buf.len()
+        if this.tx_pos < this.tx_len
             && let Poll::Ready(Err(err)) = this.poll_flush_tx(cx)
         {
             return Poll::Ready(Err(err));
@@ -466,7 +476,9 @@ impl<C: UnbufferedTlsConn + Unpin> AsyncRead for UnbufferedTlsStream<C> {
                         }
                     }
                     Ok(ConnectionState::EncodeTlsData(mut enc)) => {
-                        if let Err(err) = encode_into_vec(&mut enc, &mut this.tx_buf) {
+                        if let Err(err) =
+                            encode_into_tx(&mut enc, &mut this.tx_buf, &mut this.tx_len)
+                        {
                             this.advance_rx(total_discard);
                             return Poll::Ready(Err(err));
                         }
@@ -553,7 +565,7 @@ impl<C: UnbufferedTlsConn + Unpin> UnbufferedTlsStream<C> {
         cx: &mut Context<'_>,
         slices: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        if self.tx_pos < self.tx_buf.len() {
+        if self.tx_pos < self.tx_len {
             match self.poll_flush_tx(cx) {
                 Poll::Ready(Ok(())) => {}
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
@@ -580,9 +592,12 @@ impl<C: UnbufferedTlsConn + Unpin> UnbufferedTlsStream<C> {
                             let mut bytes: &[u8] = slice;
                             while !bytes.is_empty() && budget > 0 {
                                 let take = bytes.len().min(MAX_TLS_PLAINTEXT_RECORD).min(budget);
-                                if let Err(err) =
-                                    encrypt_into_vec(&mut wt, &bytes[..take], &mut self.tx_buf)
-                                {
+                                if let Err(err) = encrypt_into_tx(
+                                    &mut wt,
+                                    &bytes[..take],
+                                    &mut self.tx_buf,
+                                    &mut self.tx_len,
+                                ) {
                                     return Poll::Ready(Err(err));
                                 }
                                 bytes = &bytes[take..];
@@ -610,7 +625,9 @@ impl<C: UnbufferedTlsConn + Unpin> UnbufferedTlsStream<C> {
                         }
                     }
                     Ok(ConnectionState::EncodeTlsData(mut enc)) => {
-                        if let Err(err) = encode_into_vec(&mut enc, &mut self.tx_buf) {
+                        if let Err(err) =
+                            encode_into_tx(&mut enc, &mut self.tx_buf, &mut self.tx_len)
+                        {
                             return Poll::Ready(Err(err));
                         }
                     }
@@ -706,7 +723,7 @@ impl<C: UnbufferedTlsConn + Unpin> AsyncWrite for UnbufferedTlsStream<C> {
             }
             let UnbufferedStatus { state, .. } = this.conn.process_records(&mut []);
             if let Ok(ConnectionState::WriteTraffic(mut wt)) = state {
-                let _ = queue_close_notify_into_vec(&mut wt, &mut this.tx_buf);
+                let _ = queue_close_notify_into_tx(&mut wt, &mut this.tx_buf, &mut this.tx_len);
             }
             this.sent_close_notify = true;
         }
