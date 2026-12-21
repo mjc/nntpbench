@@ -258,6 +258,7 @@ pub enum ResponseFrameParse<'a> {
 pub(crate) struct ResponseInitial {
     status: StatusCode,
     descriptor: ResponseDescriptor,
+    line_end: usize,
     article: Option<ResponseInitialArticle>,
 }
 
@@ -336,6 +337,7 @@ impl ResponseInitial {
                 ResponseInitialParse::Complete(Self {
                     status,
                     descriptor,
+                    line_end,
                     article,
                 })
             }
@@ -354,6 +356,11 @@ impl ResponseInitial {
     #[must_use]
     pub(crate) const fn descriptor(self) -> ResponseDescriptor {
         self.descriptor
+    }
+
+    #[must_use]
+    pub(crate) const fn line_end(self) -> usize {
+        self.line_end
     }
 
     #[must_use]
@@ -2494,23 +2501,63 @@ impl ResponseDescriptor {
             return response_descriptor(kind, code, framing);
         }
 
-        responses_for_request(kind)
-            .find(|descriptor| descriptor.status_code() == status)
-            .unwrap_or_else(|| {
-                // RFC 3977 section 3.2 says extensions keep response framing
-                // code-driven except for the 211 GROUP/LISTGROUP exception.
-                // Unknown request kinds therefore fall back to status metadata.
-                let framing = if matches!(kind, RequestKind::Unknown)
-                    && status_implies_multiline(status.as_u16())
-                {
-                    ResponseFraming::Multiline
-                } else if matches!(kind, RequestKind::Unknown) {
-                    ResponseFraming::SingleLine
-                } else {
-                    ResponseFraming::Unexpected
-                };
-                response_descriptor(kind, status.as_u16(), framing)
-            })
+        let code = status.as_u16();
+        let framing = if let Some(framing) = success_framing_for_request_status(kind, code) {
+            framing
+        } else if matches!(kind, RequestKind::Unknown) && status_implies_multiline(code) {
+            // RFC 3977 section 3.2 says extensions keep response framing
+            // code-driven except for the 211 GROUP/LISTGROUP exception.
+            // Unknown request kinds therefore fall back to status metadata.
+            ResponseFraming::Multiline
+        } else if matches!(kind, RequestKind::Unknown) {
+            ResponseFraming::SingleLine
+        } else {
+            ResponseFraming::Unexpected
+        };
+        response_descriptor(kind, code, framing)
+    }
+}
+
+const fn success_framing_for_request_status(
+    kind: RequestKind,
+    code: u16,
+) -> Option<ResponseFraming> {
+    match (kind, code) {
+        (RequestKind::Article, 220)
+        | (RequestKind::Head | RequestKind::Xhdr, 221)
+        | (RequestKind::Body, 222)
+        | (RequestKind::ListGroup, 211)
+        | (RequestKind::Help, 100)
+        | (RequestKind::Capabilities, 101)
+        | (
+            RequestKind::List
+            | RequestKind::ListActive
+            | RequestKind::ListActiveTimes
+            | RequestKind::ListNewsgroups
+            | RequestKind::ListOverviewFmt
+            | RequestKind::ListHeaders
+            | RequestKind::ListDistribPats,
+            215,
+        )
+        | (RequestKind::Over | RequestKind::Xover, 224)
+        | (RequestKind::Hdr, 225)
+        | (RequestKind::NewNews, 230)
+        | (RequestKind::NewGroups, 231) => Some(ResponseFraming::Multiline),
+        (RequestKind::Stat | RequestKind::Last | RequestKind::Next, 223)
+        | (RequestKind::Group, 211)
+        | (RequestKind::Date, 111)
+        | (RequestKind::Post, 240 | 340)
+        | (RequestKind::Ihave, 235 | 335)
+        | (RequestKind::Check, 238)
+        | (RequestKind::TakeThis, 239)
+        | (RequestKind::AuthInfoUser, 281 | 381)
+        | (RequestKind::AuthInfoPass, 281)
+        | (RequestKind::AuthInfo, 281 | 283 | 383)
+        | (RequestKind::ModeReader, 200 | 201)
+        | (RequestKind::ModeStream, 203)
+        | (RequestKind::Quit, 205)
+        | (RequestKind::StartTls, 382) => Some(ResponseFraming::SingleLine),
+        _ => None,
     }
 }
 
@@ -2584,6 +2631,7 @@ fn is_specific_error_status_for_request(kind: RequestKind, code: u16) -> bool {
 // the historical exception: GROUP returns a single-line 211 and LISTGROUP
 // returns a multi-line 211. RFC 3977 section 9.4 defines the generic
 // simple-response vs multi-line-response grammar.
+#[cfg(test)]
 static RESPONSE_DESCRIPTORS: &[ResponseDescriptor] = &[
     // RFC 3977 section 6.2 article retrieval commands.
     response_descriptor(RequestKind::Article, 220, ResponseFraming::Multiline),
@@ -2676,6 +2724,7 @@ impl ResponseFraming {
     }
 }
 
+#[cfg(test)]
 fn responses_for_request(kind: RequestKind) -> impl Iterator<Item = ResponseDescriptor> {
     RESPONSE_DESCRIPTORS
         .iter()
@@ -3195,7 +3244,14 @@ fn validate_u_text(value: &[u8]) -> bool {
     })
 }
 
+fn is_ascii_u_char(byte: u8) -> bool {
+    matches!(byte, 0x01..=0x09 | 0x0b..=0x0c | 0x0e..=0x7e)
+}
+
 fn validate_u_chars(value: &[u8]) -> bool {
+    if value.iter().all(|&byte| is_ascii_u_char(byte)) {
+        return true;
+    }
     std::str::from_utf8(value).is_ok_and(|text| text.chars().all(is_u_char))
 }
 

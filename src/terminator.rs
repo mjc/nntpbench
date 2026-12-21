@@ -80,18 +80,18 @@ impl TerminatorStatus {
 /// Find a strict CRLF-terminated NNTP response line.
 #[must_use]
 pub fn detect_response_line_end(buffer: &[u8]) -> ResponseLineStatus {
-    for index in 0..buffer.len() {
-        match buffer[index] {
-            b'\r' if index + 1 == buffer.len() => return ResponseLineStatus::NeedMore,
-            b'\r' if buffer[index + 1] == b'\n' => {
-                return ResponseLineStatus::CompleteAt(index + 2);
-            }
-            b'\r' | b'\n' => return ResponseLineStatus::Invalid,
-            _ => {}
+    let Some(index) = memchr::memchr2(b'\r', b'\n', buffer) else {
+        return ResponseLineStatus::NeedMore;
+    };
+    if buffer[index] == b'\r' {
+        match buffer.get(index + 1) {
+            None => ResponseLineStatus::NeedMore,
+            Some(&b'\n') => ResponseLineStatus::CompleteAt(index + 2),
+            Some(_) => ResponseLineStatus::Invalid,
         }
+    } else {
+        ResponseLineStatus::Invalid
     }
-
-    ResponseLineStatus::NeedMore
 }
 
 /// Find a strict CRLF-terminated NNTP response line, enforcing `max_len`.

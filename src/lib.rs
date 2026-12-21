@@ -1999,20 +1999,31 @@ impl LoadSessionOutcome {
     }
 }
 
-/// Poll `future` once immediately before arming a `tokio::time::Sleep` timer so
-/// operations satisfied by already-buffered bytes or non-blocking socket writes
-/// avoid timer-wheel churn while preserving timeout semantics whenever I/O parks.
-async fn await_with_timeout<F: Future>(
+/// Poll `future` once immediately before arming a reusable pinned `Sleep` timer
+/// so operations satisfied by already-buffered bytes or non-blocking socket I/O
+/// avoid timer-wheel churn while keeping a single timer resource per connection.
+async fn await_with_reusable_timeout<F: Future>(
+    sleep: &mut Pin<&mut time::Sleep>,
     duration: Duration,
     future: F,
-) -> Result<F::Output, time::error::Elapsed> {
+) -> Result<F::Output, ()> {
     let mut future = std::pin::pin!(future);
     if let std::task::Poll::Ready(output) =
         poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx))).await
     {
         return Ok(output);
     }
-    time::timeout(duration, future).await
+    sleep.as_mut().reset(time::Instant::now() + duration);
+    poll_fn(|cx| {
+        if let std::task::Poll::Ready(output) = future.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Ok(output));
+        }
+        if sleep.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Err(()));
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }
 
 impl LoadSession {
@@ -2153,6 +2164,66 @@ impl LoadSession {
             .await
     }
 
+    fn can_issue_more(&self, issued: u64, stats: &Stats, stop: &AtomicBool) -> bool {
+        !stop.load(Ordering::Acquire)
+            && self.requests.is_none_or(|requests| issued < requests)
+            && !transfer_limit_reached(stats, self.transfer_bytes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_completed_response(
+        &self,
+        command_id: u64,
+        response_len: usize,
+        was_draining: bool,
+        stats: &Stats,
+        stop: &AtomicBool,
+        session_stats: &mut SessionStats,
+        outcome: &mut LoadSessionOutcome,
+        issued_times: &mut VecDeque<Instant>,
+        record_schedule_latency: bool,
+    ) {
+        if record_schedule_latency {
+            outcome.completed_requests += 1;
+            if let Some(issued_at) = issued_times.pop_front()
+                && let Some(histogram) = outcome.latency_histogram.as_mut()
+            {
+                histogram.record(Instant::now().saturating_duration_since(issued_at));
+            }
+        }
+
+        stats
+            .bytes_sent
+            .fetch_add(response_len as u64, Ordering::Relaxed);
+        session_stats.commands = session_stats.commands.wrapping_add(1);
+        if was_draining {
+            outcome.drained_requests += 1;
+        }
+        #[cfg(all(feature = "coz", target_os = "linux"))]
+        coz::progress!("client.response");
+        match client_command_kind(command_id, self.command_mix) {
+            ClientCommandMix::Article => {
+                session_stats.article_requests = session_stats.article_requests.wrapping_add(1);
+            }
+            ClientCommandMix::Body => {
+                session_stats.body_requests = session_stats.body_requests.wrapping_add(1);
+            }
+            ClientCommandMix::Stat => {}
+            ClientCommandMix::Alternate | ClientCommandMix::Mixed => {
+                unreachable!("client_command_kind should normalize command mixes")
+            }
+        }
+        if session_stats.commands >= LOAD_STATS_FLUSH_COMMANDS {
+            flush_load_session_stats(stats, session_stats);
+        }
+
+        if self.transfer_bytes != 0
+            && stats.bytes_sent.load(Ordering::Relaxed) >= self.transfer_bytes
+        {
+            stop.store(true, Ordering::Release);
+        }
+    }
+
     async fn run_load_loop<S>(
         &self,
         stream: &mut S,
@@ -2172,7 +2243,12 @@ impl LoadSession {
             setup_elapsed,
             ..LoadSessionOutcome::default()
         };
-        if schedule.is_some() {
+        let mut response_reader =
+            LoadResponseReader::new(self.read_buffer_bytes, self.max_response_bytes);
+        let mut request_buffer = Vec::with_capacity(self.pipeline_depth.saturating_mul(64));
+        let mut timeout_sleep = std::pin::pin!(time::sleep(self.drain_timeout));
+
+        if let Some(schedule) = schedule {
             outcome.latency_histogram = Some(LatencyHistogram::new(
                 self.latency_range,
                 self.latency_precision,
@@ -2181,35 +2257,42 @@ impl LoadSession {
                 self.latency_range,
                 self.latency_precision,
             )?);
+            return self
+                .run_paced_load_loop(
+                    stream,
+                    stats,
+                    stop,
+                    measurement_started,
+                    schedule,
+                    &mut response_reader,
+                    &mut request_buffer,
+                    &mut timeout_sleep,
+                    outcome,
+                )
+                .await;
         }
-        let mut response_reader =
-            LoadResponseReader::new(self.read_buffer_bytes, self.max_response_bytes);
-        let mut request_buffer = Vec::with_capacity(self.pipeline_depth.saturating_mul(64));
+
         let mut issued = 0_u64;
         let mut received = 0_u64;
         let mut in_flight = 0_usize;
-        let mut issued_times = VecDeque::with_capacity(self.pipeline_depth);
+        let mut issued_times = VecDeque::new();
         let mut session_stats = SessionStats::default();
         loop {
             if in_flight == 0 {
-                let batch = await_with_timeout(
-                    self.drain_timeout,
-                    self.issue_load_batch(
+                let batch = self
+                    .write_load_batch(
                         stream,
                         &mut request_buffer,
                         issued,
                         self.pipeline_depth,
                         stats,
                         stop,
-                        schedule,
-                        &mut outcome,
-                        &mut issued_times,
-                    ),
-                )
-                .await;
+                        &mut timeout_sleep,
+                    )
+                    .await;
                 in_flight += match batch {
                     Ok(result) => result?,
-                    Err(_) => {
+                    Err(()) => {
                         return Ok(self.timeout_outcome(outcome, measurement_started, in_flight));
                     }
                 };
@@ -2223,7 +2306,8 @@ impl LoadSession {
             let command_id = self.next_id.wrapping_add(received);
             let request_kind = request_kind_for_client_command(command_id, self.command_mix);
             let expected_message_id = self.expected_message_id(command_id, received)?;
-            let response = await_with_timeout(
+            let response = await_with_reusable_timeout(
+                &mut timeout_sleep,
                 self.drain_timeout,
                 response_reader.read_response(
                     stream,
@@ -2234,72 +2318,40 @@ impl LoadSession {
             .await;
             let response_len = match response {
                 Ok(result) => result?,
-                Err(_) => {
+                Err(()) => {
                     return Ok(self.timeout_outcome(outcome, measurement_started, in_flight));
                 }
             };
             let was_draining = stop.load(Ordering::Acquire);
             received = received.wrapping_add(1);
             in_flight -= 1;
-            if schedule.is_some() {
-                outcome.completed_requests += 1;
-                if let Some(issued_at) = issued_times.pop_front()
-                    && let Some(histogram) = outcome.latency_histogram.as_mut()
-                {
-                    histogram.record(Instant::now().saturating_duration_since(issued_at));
-                }
-            }
-
-            stats
-                .bytes_sent
-                .fetch_add(response_len as u64, Ordering::Relaxed);
-            session_stats.commands = session_stats.commands.wrapping_add(1);
-            if was_draining {
-                outcome.drained_requests += 1;
-            }
-            #[cfg(all(feature = "coz", target_os = "linux"))]
-            coz::progress!("client.response");
-            match client_command_kind(command_id, self.command_mix) {
-                ClientCommandMix::Article => {
-                    session_stats.article_requests = session_stats.article_requests.wrapping_add(1);
-                }
-                ClientCommandMix::Body => {
-                    session_stats.body_requests = session_stats.body_requests.wrapping_add(1);
-                }
-                ClientCommandMix::Stat => {}
-                ClientCommandMix::Alternate | ClientCommandMix::Mixed => {
-                    unreachable!("client_command_kind should normalize command mixes")
-                }
-            }
-            if session_stats.commands >= LOAD_STATS_FLUSH_COMMANDS {
-                flush_load_session_stats(stats, &mut session_stats);
-            }
-
-            if self.transfer_bytes != 0
-                && stats.bytes_sent.load(Ordering::Relaxed) >= self.transfer_bytes
-            {
-                stop.store(true, Ordering::Release);
-            }
+            self.record_completed_response(
+                command_id,
+                response_len,
+                was_draining,
+                stats,
+                stop,
+                &mut session_stats,
+                &mut outcome,
+                &mut issued_times,
+                false,
+            );
 
             if in_flight <= self.pipeline_depth / 2 {
-                let batch = await_with_timeout(
-                    self.drain_timeout,
-                    self.issue_load_batch(
+                let batch = self
+                    .write_load_batch(
                         stream,
                         &mut request_buffer,
                         issued,
                         self.pipeline_depth - in_flight,
                         stats,
                         stop,
-                        schedule,
-                        &mut outcome,
-                        &mut issued_times,
-                    ),
-                )
-                .await;
+                        &mut timeout_sleep,
+                    )
+                    .await;
                 let filled = match batch {
                     Ok(result) => result?,
-                    Err(_) => {
+                    Err(()) => {
                         return Ok(self.timeout_outcome(outcome, measurement_started, in_flight));
                     }
                 };
@@ -2315,57 +2367,208 @@ impl LoadSession {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn issue_load_batch<S>(
+    async fn run_paced_load_loop<S>(
         &self,
         stream: &mut S,
-        buffer: &mut Vec<u8>,
-        issued: u64,
-        capacity: usize,
         stats: &Stats,
         stop: &AtomicBool,
-        schedule: Option<OfferedLoadSchedule>,
-        outcome: &mut LoadSessionOutcome,
-        issued_times: &mut VecDeque<Instant>,
-    ) -> io::Result<usize>
+        measurement_started: Instant,
+        schedule: OfferedLoadSchedule,
+        response_reader: &mut LoadResponseReader,
+        request_buffer: &mut Vec<u8>,
+        timeout_sleep: &mut Pin<&mut time::Sleep>,
+        mut outcome: LoadSessionOutcome,
+    ) -> io::Result<LoadSessionOutcome>
     where
-        S: AsyncWrite + Unpin,
+        S: AsyncRead + AsyncWrite + Unpin,
     {
-        if let Some(schedule) = schedule
-            && let Some(delay) = schedule
-                .deadline(issued)
-                .checked_duration_since(Instant::now())
-        {
-            time::sleep(delay).await;
+        let mut pace_sleep = std::pin::pin!(time::sleep(Duration::ZERO));
+        let mut active = ActiveLoadResponse::default();
+        let mut issued = 0_u64;
+        let mut received = 0_u64;
+        let mut in_flight = 0_usize;
+        let mut issued_times = VecDeque::with_capacity(self.pipeline_depth);
+        let mut session_stats = SessionStats::default();
+        let mut drain_armed = false;
+
+        loop {
+            if in_flight > 0 {
+                let command_id = self.next_id.wrapping_add(received);
+                let request_kind = request_kind_for_client_command(command_id, self.command_mix);
+                let expected_message_id = self.expected_message_id(command_id, received)?;
+                if let Some(response_len) = response_reader.advance_response(
+                    &mut active,
+                    request_kind,
+                    expected_message_id.as_ref().map(MessageId::as_str),
+                )? {
+                    active = ActiveLoadResponse::default();
+                    drain_armed = false;
+                    let was_draining = stop.load(Ordering::Acquire);
+                    received = received.wrapping_add(1);
+                    in_flight -= 1;
+                    self.record_completed_response(
+                        command_id,
+                        response_len,
+                        was_draining,
+                        stats,
+                        stop,
+                        &mut session_stats,
+                        &mut outcome,
+                        &mut issued_times,
+                        true,
+                    );
+                    continue;
+                }
+            }
+
+            let can_issue = self.can_issue_more(issued, stats, stop);
+            if can_issue && in_flight < self.pipeline_depth {
+                let now = Instant::now();
+                let due = schedule.due_count(now).saturating_sub(issued);
+                if due > 0 {
+                    let capacity = usize::try_from(due)
+                        .unwrap_or(usize::MAX)
+                        .min(self.pipeline_depth - in_flight);
+                    let batch = self
+                        .write_load_batch(
+                            stream,
+                            request_buffer,
+                            issued,
+                            capacity,
+                            stats,
+                            stop,
+                            timeout_sleep,
+                        )
+                        .await;
+                    let filled = match batch {
+                        Ok(result) => result?,
+                        Err(()) => {
+                            return Ok(self.timeout_outcome(
+                                outcome,
+                                measurement_started,
+                                in_flight,
+                            ));
+                        }
+                    };
+                    if filled > 0 {
+                        let actual_issue = Instant::now();
+                        for index in 0..filled {
+                            let request_index = issued.saturating_add(index as u64);
+                            let deadline = schedule.deadline(request_index);
+                            let delay = actual_issue.saturating_duration_since(deadline);
+                            outcome.scheduled_requests =
+                                outcome.scheduled_requests.saturating_add(1);
+                            outcome.issued_requests = outcome.issued_requests.saturating_add(1);
+                            if !delay.is_zero() {
+                                outcome.missed_issue_deadlines =
+                                    outcome.missed_issue_deadlines.saturating_add(1);
+                            }
+                            if let Some(histogram) = outcome.schedule_delay_histogram.as_mut() {
+                                histogram.record(delay);
+                            }
+                            issued_times.push_back(actual_issue);
+                        }
+                        let backlog = schedule
+                            .due_count(actual_issue)
+                            .saturating_sub(issued.saturating_add(filled as u64));
+                        outcome.peak_backlog = outcome.peak_backlog.max(backlog);
+                        if in_flight == 0 {
+                            drain_armed = false;
+                        }
+                        issued = issued.wrapping_add(filled as u64);
+                        in_flight += filled;
+                        continue;
+                    }
+                }
+            }
+
+            if in_flight == 0 {
+                if !self.can_issue_more(issued, stats, stop) {
+                    break;
+                }
+                let delay = schedule
+                    .deadline(issued)
+                    .saturating_duration_since(Instant::now());
+                if !delay.is_zero() {
+                    let wait = delay.min(Duration::from_millis(50));
+                    pace_sleep.as_mut().reset(time::Instant::now() + wait);
+                    pace_sleep.as_mut().await;
+                }
+                continue;
+            }
+
+            response_reader.compact_if_needed();
+            if !drain_armed {
+                timeout_sleep
+                    .as_mut()
+                    .reset(time::Instant::now() + self.drain_timeout);
+                drain_armed = true;
+            }
+
+            let wait_for_pace = if can_issue && in_flight < self.pipeline_depth {
+                let delay = schedule
+                    .deadline(issued)
+                    .saturating_duration_since(Instant::now());
+                if delay.is_zero() {
+                    continue;
+                }
+                pace_sleep.as_mut().reset(time::Instant::now() + delay);
+                true
+            } else {
+                false
+            };
+
+            if wait_for_pace {
+                tokio::select! {
+                    biased;
+                    read = read_into_load_buffer(
+                        stream,
+                        &mut response_reader.buffer,
+                        response_reader.read_buffer_bytes,
+                    ) => {
+                        if read? == 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "server closed before completing response",
+                            ));
+                        }
+                        drain_armed = false;
+                    }
+                    () = pace_sleep.as_mut() => {}
+                    () = timeout_sleep.as_mut() => {
+                        return Ok(self.timeout_outcome(outcome, measurement_started, in_flight));
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    read = read_into_load_buffer(
+                        stream,
+                        &mut response_reader.buffer,
+                        response_reader.read_buffer_bytes,
+                    ) => {
+                        if read? == 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "server closed before completing response",
+                            ));
+                        }
+                        drain_armed = false;
+                    }
+                    () = timeout_sleep.as_mut() => {
+                        return Ok(self.timeout_outcome(outcome, measurement_started, in_flight));
+                    }
+                }
+            }
         }
 
-        let filled = self
-            .write_load_batch(stream, buffer, issued, capacity, stats, stop)
-            .await?;
-        if let Some(schedule) = schedule {
-            let actual_issue = Instant::now();
-            for index in 0..filled {
-                let request_index = issued.saturating_add(index as u64);
-                let deadline = schedule.deadline(request_index);
-                let delay = actual_issue.saturating_duration_since(deadline);
-                outcome.scheduled_requests = outcome.scheduled_requests.saturating_add(1);
-                outcome.issued_requests = outcome.issued_requests.saturating_add(1);
-                if !delay.is_zero() {
-                    outcome.missed_issue_deadlines =
-                        outcome.missed_issue_deadlines.saturating_add(1);
-                }
-                if let Some(histogram) = outcome.schedule_delay_histogram.as_mut() {
-                    histogram.record(delay);
-                }
-                issued_times.push_back(actual_issue);
-            }
-            let backlog = schedule
-                .due_count(actual_issue)
-                .saturating_sub(issued.saturating_add(filled as u64));
-            outcome.peak_backlog = outcome.peak_backlog.max(backlog);
-        }
-        Ok(filled)
+        outcome.measurement_elapsed = measurement_started.elapsed();
+        flush_load_session_stats(stats, &mut session_stats);
+
+        Ok(outcome)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn write_load_batch<S>(
         &self,
         stream: &mut S,
@@ -2374,7 +2577,8 @@ impl LoadSession {
         capacity: usize,
         stats: &Stats,
         stop: &AtomicBool,
-    ) -> io::Result<usize>
+        timeout_sleep: &mut Pin<&mut time::Sleep>,
+    ) -> Result<io::Result<usize>, ()>
     where
         S: AsyncWrite + Unpin,
     {
@@ -2396,7 +2600,7 @@ impl LoadSession {
                 self.total_clients,
                 self.workload_policy,
             );
-            append_load_workload_request(
+            if let Err(err) = append_load_workload_request(
                 buffer,
                 LoadWorkloadRequest {
                     command_id,
@@ -2407,17 +2611,27 @@ impl LoadSession {
                     client_index: self.client_index,
                     total_clients: self.total_clients,
                 },
-            )?;
+            ) {
+                return Ok(Err(err));
+            }
             filled += 1;
         }
 
         if filled != 0 {
-            await_with_timeout(self.drain_timeout, stream.write_all(buffer))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "load write timed out"))??;
+            match await_with_reusable_timeout(
+                timeout_sleep,
+                self.drain_timeout,
+                stream.write_all(buffer),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Ok(Err(err)),
+                Err(()) => return Err(()),
+            }
             stats.pipeline_batches.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(filled)
+        Ok(Ok(filled))
     }
 }
 
@@ -2450,6 +2664,13 @@ fn bounded_response_len(response_len: usize, added: usize, max: usize) -> io::Re
     Ok(response_len)
 }
 
+#[derive(Default)]
+struct ActiveLoadResponse {
+    framer: terminator::MultilineFramer,
+    response_len: usize,
+    multiline: bool,
+}
+
 impl LoadResponseReader {
     fn new(read_buffer_bytes: usize, max_response_bytes: usize) -> Self {
         let read_buffer_bytes = read_buffer_bytes.max(1);
@@ -2461,6 +2682,52 @@ impl LoadResponseReader {
         }
     }
 
+    fn advance_response(
+        &mut self,
+        active: &mut ActiveLoadResponse,
+        kind: RequestKind,
+        expected_message_id: Option<&str>,
+    ) -> io::Result<Option<usize>> {
+        if !active.multiline
+            && let Some((line_end, is_multiline)) =
+                self.validate_initial_line(kind, expected_message_id)?
+        {
+            if !is_multiline {
+                self.start += line_end;
+                return Ok(Some(line_end));
+            }
+            active.response_len = line_end;
+            self.start += line_end;
+            active.multiline = true;
+        }
+
+        if active.multiline {
+            let data = &self.buffer[self.start..];
+            match active.framer.push(data) {
+                terminator::MultilineFrameProgress::Complete(bounds) => {
+                    let consumed = bounds.chunk_consumed().get();
+                    let frame_len = bounded_response_len(
+                        active.response_len,
+                        consumed,
+                        self.max_response_bytes,
+                    )?;
+                    self.start += consumed;
+                    return Ok(Some(frame_len));
+                }
+                terminator::MultilineFrameProgress::NeedMore => {
+                    active.response_len = bounded_response_len(
+                        active.response_len,
+                        data.len(),
+                        self.max_response_bytes,
+                    )?;
+                    self.start = self.buffer.len();
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
     async fn read_response<R>(
         &mut self,
         stream: &mut R,
@@ -2470,43 +2737,13 @@ impl LoadResponseReader {
     where
         R: AsyncRead + Unpin,
     {
-        let mut framer = terminator::MultilineFramer::default();
-        let mut response_len = 0_usize;
-        let mut multiline = false;
+        let mut active = ActiveLoadResponse::default();
 
         loop {
-            if !multiline
-                && let Some((line_end, is_multiline)) =
-                    self.validate_initial_line(kind, expected_message_id)?
+            if let Some(frame_len) =
+                self.advance_response(&mut active, kind, expected_message_id)?
             {
-                if !is_multiline {
-                    self.start += line_end;
-                    return Ok(line_end);
-                }
-                response_len = line_end;
-                self.start += line_end;
-                multiline = true;
-            }
-
-            if multiline {
-                let data = &self.buffer[self.start..];
-                match framer.push(data) {
-                    terminator::MultilineFrameProgress::Complete(bounds) => {
-                        let consumed = bounds.chunk_consumed().get();
-                        let frame_len =
-                            bounded_response_len(response_len, consumed, self.max_response_bytes)?;
-                        self.start += consumed;
-                        return Ok(frame_len);
-                    }
-                    terminator::MultilineFrameProgress::NeedMore => {
-                        response_len = bounded_response_len(
-                            response_len,
-                            data.len(),
-                            self.max_response_bytes,
-                        )?;
-                        self.start = self.buffer.len();
-                    }
-                }
+                return Ok(frame_len);
             }
 
             self.compact_if_needed();
@@ -2537,14 +2774,21 @@ impl LoadResponseReader {
                 ));
             }
         };
-        let line_end = find_crlf_line_end(data, 0).expect("validated response line");
+        let line_end = initial.line_end();
         if let Some(expected) = expected_message_id {
-            let actual = response_message_id(&data[..line_end]).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "response did not include a Message-ID",
-                )
-            })?;
+            let actual = initial
+                .article()
+                .map(|article| {
+                    let range = article.message_id();
+                    &data[range.start()..range.end()]
+                })
+                .or_else(|| response_message_id(&data[..line_end]))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "response did not include a Message-ID",
+                    )
+                })?;
             if actual != expected.as_bytes() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -21692,12 +21936,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn await_with_timeout_completes_ready_and_pending_futures_and_enforces_deadline() {
-        let ready = await_with_timeout(Duration::from_secs(1), async { 42 }).await;
+    async fn await_with_reusable_timeout_completes_ready_and_pending_futures_and_enforces_deadline()
+    {
+        let mut sleep = std::pin::pin!(time::sleep(Duration::from_secs(1)));
+
+        let ready =
+            await_with_reusable_timeout(&mut sleep, Duration::from_secs(1), async { 42 }).await;
         assert_eq!(ready, Ok(42));
 
         let mut polled_once = false;
-        let deferred = await_with_timeout(
+        let deferred = await_with_reusable_timeout(
+            &mut sleep,
             Duration::from_secs(1),
             poll_fn(|cx| {
                 if polled_once {
@@ -21712,8 +21961,60 @@ mod tests {
         .await;
         assert_eq!(deferred, Ok(99));
 
-        let expired =
-            await_with_timeout(Duration::from_millis(10), std::future::pending::<()>()).await;
+        let expired = await_with_reusable_timeout(
+            &mut sleep,
+            Duration::from_millis(10),
+            std::future::pending::<()>(),
+        )
+        .await;
         assert!(expired.is_err());
+    }
+
+    #[tokio::test]
+    async fn offered_load_reads_fast_responses_without_waiting_for_next_batch_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            reader.get_mut().write_all(b"200 ready\r\n").await.unwrap();
+            for _ in 0..4 {
+                let mut request = String::new();
+                reader.read_line(&mut request).await.unwrap();
+                reader
+                    .get_mut()
+                    .write_all(b"223 1 <stat@test> status\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let mut args = test_fetch_args();
+        args.connect = address;
+        args.requests = 4;
+        args.connections = 1;
+        args.total_clients = 1;
+        args.pipeline_depth = 64;
+        args.command_mix = ClientCommandMix::Stat;
+        args.offered_rate = Some(20.0);
+        args.setup_timeout_secs = 1;
+        args.drain_timeout_secs = 1;
+        let config = LoadConfig::from_args(args).unwrap();
+        let outcome = LoadSession::new(&config, 0, config.start_id, config.requests)
+            .run(Arc::new(Stats::new()), Arc::new(AtomicBool::new(false)))
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(outcome.completed_requests, 4);
+        assert!(
+            outcome
+                .latency_histogram
+                .as_ref()
+                .unwrap()
+                .percentile(0.95)
+                .unwrap()
+                < Duration::from_millis(25)
+        );
     }
 }

@@ -105,10 +105,11 @@ fragmentation/ownership tests in the normal Rust test suite.
 
 ## Profiling
 
-Install Hot Lap 0.1.0 with the Tokio console backend enabled:
+Install Hot Lap 0.1.0 (from crates.io for CPU/memory/latency/off-CPU, or from
+Git with `--features tokio-console` for Tokio task captures):
 
 ```bash
-cargo install hotlap --version 0.1.0 --locked --features tokio-console
+cargo install --git https://github.com/mjc/hotlap --locked --features tokio-console hotlap
 ```
 
 The profiling scripts use `cargo hotlap` and save timestamped captures beneath
