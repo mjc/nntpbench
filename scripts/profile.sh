@@ -10,11 +10,12 @@ usage() {
 Usage: scripts/profile.sh [--pid PID] [nntpbench ARGS...]
 
 Capture a CPU profile with Hot Lap 0.1.0. With no arguments, profile
-`nntpbench server` until it exits or Hot Lap reaches PROFILE_SECONDS.
+`nntpbench server` until you stop it with Ctrl-C. PROFILE_SECONDS bounds PID
+attachments; launched commands run until they exit or you stop the capture.
 
 Environment:
   OUTPUT_DIR       Capture directory (default: target/profiling/hotlap/cpu-TIMESTAMP)
-  PROFILE_SECONDS  Maximum capture duration (default: 3600)
+  PROFILE_SECONDS  PID attachment duration (default: 3600)
   PROFILE_EVENT    perf event: default, cpu-clock, task-clock, or cycles
   PROFILE_FREQ     Sampling frequency (default: 997)
   PROFILE_CALL_GRAPH  dwarf or fp (default: dwarf)

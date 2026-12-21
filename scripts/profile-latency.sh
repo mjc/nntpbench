@@ -15,7 +15,7 @@ The default mode is `latency`.
 
 Environment:
   OUTPUT_DIR       Capture directory (default: target/profiling/hotlap/MODE-TIMESTAMP)
-  PROFILE_SECONDS  Maximum capture duration (default: 30)
+  PROFILE_SECONDS  Capture bound where supported (default: 30)
 EOF
 }
 
