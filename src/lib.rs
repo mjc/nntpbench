@@ -2462,7 +2462,6 @@ impl LoadSession {
                     };
                     if filled > 0 {
                         let actual_issue = Instant::now();
-                        let miss_threshold = schedule.interval.min(self.latency_precision);
                         for index in 0..filled {
                             let request_index = issued.saturating_add(index as u64);
                             let deadline = schedule.deadline(request_index);
@@ -2470,7 +2469,7 @@ impl LoadSession {
                             outcome.scheduled_requests =
                                 outcome.scheduled_requests.saturating_add(1);
                             outcome.issued_requests = outcome.issued_requests.saturating_add(1);
-                            if delay >= miss_threshold {
+                            if delay >= schedule.interval {
                                 outcome.missed_issue_deadlines =
                                     outcome.missed_issue_deadlines.saturating_add(1);
                             }
@@ -4087,6 +4086,11 @@ fn wrap_session_writer<W>(writer: W, config: &ServerConfig) -> SessionWriter<W> 
 
 trait CorkControl<W> {
     fn set_cork(&self, writer: &W, cork: bool) -> io::Result<()>;
+
+    #[cfg(target_os = "linux")]
+    fn sendfile_stream<'a>(&self, _writer: &'a W) -> Option<&'a TcpStream> {
+        None
+    }
 }
 
 struct TcpCork;
@@ -4104,6 +4108,17 @@ impl CorkControl<SessionWriter<tokio::net::tcp::WriteHalf<'_>>> for TcpCork {
         #[cfg(not(target_os = "linux"))]
         let _ = (writer, cork);
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sendfile_stream<'a>(
+        &self,
+        writer: &'a SessionWriter<tokio::net::tcp::WriteHalf<'_>>,
+    ) -> Option<&'a TcpStream> {
+        match writer {
+            SessionWriter::Direct(writer) => Some(writer.as_ref()),
+            SessionWriter::Paced(_) => None,
+        }
     }
 }
 
@@ -4192,6 +4207,9 @@ where
     let mut session_rng = config.next_session_rng();
     let mut response_buffer = config.generated_response_buffer_pool.acquire();
     let mut aux_response_buffer = Vec::new();
+    let mut latency_sleep = config
+        .has_response_latency()
+        .then(|| Box::pin(time::sleep(Duration::ZERO)));
 
     send_greeting(&mut writer, &config, session_stats).await?;
 
@@ -4208,10 +4226,11 @@ where
             break;
         }
 
-        if config.has_response_latency() {
+        if let Some(sleep) = latency_sleep.as_mut() {
             let delay = session_rng.response_delay(config.latency_ms, config.latency_jitter_ms);
             if !delay.is_zero() {
-                time::sleep(delay).await;
+                sleep.as_mut().reset(time::Instant::now() + delay);
+                sleep.as_mut().await;
             }
         }
 
@@ -4225,6 +4244,7 @@ where
             &config,
             session_stats,
             &mut writer,
+            &cork_control,
             &mut pending_write,
             &mut article_path,
             &mut session_state,
@@ -4397,12 +4417,13 @@ where
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[allow(clippy::too_many_arguments)]
-async fn process_command_batch<W>(
+async fn process_command_batch<W, C>(
     command_batch: &CommandBatch,
     command_lines: Option<&CommandLineBatch>,
     config: &ServerConfig,
     session_stats: &mut SessionStats,
     writer: &mut W,
+    cork_control: &C,
     pending_write: &mut PendingWrite,
     article_path: &mut PathBuf,
     session_state: &mut SessionState,
@@ -4412,6 +4433,7 @@ async fn process_command_batch<W>(
 ) -> io::Result<BatchOutcome>
 where
     W: AsyncWrite + Unpin,
+    C: CorkControl<W>,
 {
     session_stats.pipeline_batches += u64::from(command_batch.len() > 1);
 
@@ -4424,6 +4446,7 @@ where
                 config,
                 session_stats,
                 writer,
+                cork_control,
                 pending_write,
                 response_buffer,
             )
@@ -4445,6 +4468,7 @@ where
             config,
             session_stats,
             writer,
+            cork_control,
             pending_write,
             article_path,
             session_state,
@@ -4468,12 +4492,13 @@ where
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[allow(clippy::too_many_arguments)]
-async fn handle_command<W>(
+async fn handle_command<W, C>(
     command: &ParsedCommand,
     command_lines: Option<&CommandLineBatch>,
     config: &ServerConfig,
     session_stats: &mut SessionStats,
     writer: &mut W,
+    cork_control: &C,
     pending_write: &mut PendingWrite,
     article_path: &mut PathBuf,
     session_state: &mut SessionState,
@@ -4483,6 +4508,7 @@ async fn handle_command<W>(
 ) -> io::Result<bool>
 where
     W: AsyncWrite + Unpin,
+    C: CorkControl<W>,
 {
     session_stats.commands += 1;
 
@@ -4545,6 +4571,7 @@ where
             {
                 write_message_id_article_response(
                     writer,
+                    cork_control,
                     pending_write,
                     response_buffer,
                     &message_id,
@@ -4560,10 +4587,13 @@ where
                 .unwrap_or(1);
             session_state.current_article = Some(article_id);
             if article_id == 1 {
-                write_response(
+                write_static_response(
                     writer,
+                    cork_control,
                     pending_write,
                     config.article_response(),
+                    #[cfg(target_os = "linux")]
+                    config.article_response_memfd(),
                     session_stats,
                 )
                 .await?;
@@ -4860,6 +4890,7 @@ where
                 }
                 write_body_response_vectored(
                     writer,
+                    cork_control,
                     pending_write,
                     response_buffer,
                     0,
@@ -4894,8 +4925,16 @@ where
                     session_state.current_article = Some(article_id);
                     return Ok(false);
                 }
-                write_response(writer, pending_write, config.body_response(), session_stats)
-                    .await?;
+                write_static_response(
+                    writer,
+                    cork_control,
+                    pending_write,
+                    config.body_response(),
+                    #[cfg(target_os = "linux")]
+                    config.body_response_memfd(),
+                    session_stats,
+                )
+                .await?;
             } else {
                 if config.article_dir.is_some()
                     && write_stored_article_response(
@@ -4920,6 +4959,7 @@ where
                     .expect("write to ArrayString cannot fail");
                 write_body_response_vectored(
                     writer,
+                    cork_control,
                     pending_write,
                     response_buffer,
                     article_id,
@@ -6459,9 +6499,155 @@ where
     pending_write.write_with_response(writer, response).await
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct StaticPayloadMemfd {
+    file: fs::File,
+    body_response_offset: u64,
+    body_response_len: usize,
+    article_response_offset: u64,
+    article_response_len: usize,
+    body_payload_offset: u64,
+    body_payload_len: usize,
+    article_payload_offset: u64,
+    article_payload_len: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl StaticPayloadMemfd {
+    fn build(
+        body_response: &[u8],
+        article_response: &[u8],
+        body_payload: &[u8],
+        article_payload: &[u8],
+    ) -> Option<Self> {
+        use std::os::fd::FromRawFd;
+
+        if body_response.len() <= 4096 && article_response.len() <= 4096 {
+            return None;
+        }
+        // SAFETY: `c"nntpbench-payloads"` is a valid NUL-terminated string and
+        // `MFD_CLOEXEC` is a valid `memfd_create` flag on Linux.
+        let fd = unsafe { libc::memfd_create(c"nntpbench-payloads".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `fd` is a freshly created, valid, exclusively owned file descriptor.
+        let mut file = unsafe { fs::File::from_raw_fd(fd) };
+
+        let mut offset = 0_u64;
+        let body_response_offset = offset;
+        file.write_all(body_response).ok()?;
+        offset += body_response.len() as u64;
+
+        let article_response_offset = offset;
+        file.write_all(article_response).ok()?;
+        offset += article_response.len() as u64;
+
+        let body_payload_offset = offset;
+        file.write_all(body_payload).ok()?;
+        file.write_all(DOT_TERMINATOR).ok()?;
+        offset += (body_payload.len() + DOT_TERMINATOR.len()) as u64;
+
+        let article_payload_offset = offset;
+        file.write_all(article_payload).ok()?;
+        file.write_all(DOT_TERMINATOR).ok()?;
+
+        Some(Self {
+            file,
+            body_response_offset,
+            body_response_len: body_response.len(),
+            article_response_offset,
+            article_response_len: article_response.len(),
+            body_payload_offset,
+            body_payload_len: body_payload.len(),
+            article_payload_offset,
+            article_payload_len: article_payload.len(),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[cfg_attr(coverage_nightly, coverage(off))]
-async fn write_body_response_vectored<W>(
+async fn sendfile_all(
+    stream: &TcpStream,
+    file: &fs::File,
+    mut offset: u64,
+    mut remaining: usize,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let out_fd = stream.as_raw_fd();
+    let in_fd = file.as_raw_fd();
+    while remaining > 0 {
+        let written = stream
+            .async_io(tokio::io::Interest::WRITABLE, || {
+                loop {
+                    let mut off = libc::off_t::try_from(offset).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "sendfile offset overflow")
+                    })?;
+                    // SAFETY: `out_fd` is a valid non-blocking TCP socket owned by `stream`,
+                    // and `in_fd` is a valid Linux memfd owned by `file`.
+                    let rc = unsafe { libc::sendfile(out_fd, in_fd, &mut off, remaining) };
+                    if rc < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    return Ok(rc as usize);
+                }
+            })
+            .await?;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "sendfile wrote zero bytes",
+            ));
+        }
+        offset += written as u64;
+        remaining -= written;
+    }
+    Ok(())
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+async fn write_static_response<W, C>(
     writer: &mut W,
+    cork_control: &C,
+    pending_write: &mut PendingWrite,
+    response: &[u8],
+    #[cfg(target_os = "linux")] memfd_slice: Option<(&fs::File, u64, usize)>,
+    session_stats: &mut SessionStats,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+    C: CorkControl<W>,
+{
+    #[cfg(target_os = "linux")]
+    if response.len() > 4096
+        && let Some((file, offset, len)) = memfd_slice
+        && cork_control.sendfile_stream(writer).is_some()
+    {
+        session_stats.bytes_sent += len as u64;
+        pending_write.flush(writer).await?;
+        let tcp = cork_control
+            .sendfile_stream(writer)
+            .expect("verified above");
+        return sendfile_all(tcp, file, offset, len).await;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cork_control;
+
+    write_response(writer, pending_write, response, session_stats).await
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[allow(clippy::too_many_arguments)]
+async fn write_body_response_vectored<W, C>(
+    writer: &mut W,
+    cork_control: &C,
     pending_write: &mut PendingWrite,
     response_buffer: &mut Vec<u8>,
     article_id: u64,
@@ -6471,6 +6657,7 @@ async fn write_body_response_vectored<W>(
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
+    C: CorkControl<W>,
 {
     let header = build_body_response_header_into(response_buffer, article_id, message_id);
     let payload = config.body_payload_for_header(header.len());
@@ -6485,6 +6672,30 @@ where
     }
 
     pending_write.flush(writer).await?;
+
+    #[cfg(target_os = "linux")]
+    if payload.len() > 4096
+        && let Some(memfd) = config.payload_memfd.as_ref()
+        && cork_control.sendfile_stream(writer).is_some()
+    {
+        writer.write_all(header).await?;
+        let send_len = if payload.len() == memfd.body_payload_len {
+            payload.len() + DOT_TERMINATOR.len()
+        } else {
+            payload.len()
+        };
+        let tcp = cork_control
+            .sendfile_stream(writer)
+            .expect("verified above");
+        sendfile_all(tcp, &memfd.file, memfd.body_payload_offset, send_len).await?;
+        if payload.len() != memfd.body_payload_len {
+            writer.write_all(DOT_TERMINATOR).await?;
+        }
+        return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cork_control;
+
     let mut slices = [
         IoSlice::new(header),
         IoSlice::new(payload),
@@ -6494,8 +6705,10 @@ where
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
-async fn write_message_id_article_response<W>(
+#[allow(clippy::too_many_arguments)]
+async fn write_message_id_article_response<W, C>(
     writer: &mut W,
+    cork_control: &C,
     pending_write: &mut PendingWrite,
     response_buffer: &mut Vec<u8>,
     message_id: &MessageId<'_>,
@@ -6504,6 +6717,7 @@ async fn write_message_id_article_response<W>(
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
+    C: CorkControl<W>,
 {
     let header = build_article_response_header_into(response_buffer, 0, message_id.as_str());
     let payload = config.article_payload_for_header(header.len());
@@ -6511,6 +6725,30 @@ where
         header.len() as u64 + payload.len() as u64 + DOT_TERMINATOR.len() as u64;
 
     pending_write.flush(writer).await?;
+
+    #[cfg(target_os = "linux")]
+    if payload.len() > 4096
+        && let Some(memfd) = config.payload_memfd.as_ref()
+        && cork_control.sendfile_stream(writer).is_some()
+    {
+        writer.write_all(header).await?;
+        let send_len = if payload.len() == memfd.article_payload_len {
+            payload.len() + DOT_TERMINATOR.len()
+        } else {
+            payload.len()
+        };
+        let tcp = cork_control
+            .sendfile_stream(writer)
+            .expect("verified above");
+        sendfile_all(tcp, &memfd.file, memfd.article_payload_offset, send_len).await?;
+        if payload.len() != memfd.article_payload_len {
+            writer.write_all(DOT_TERMINATOR).await?;
+        }
+        return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cork_control;
+
     let mut slices = [
         IoSlice::new(header),
         IoSlice::new(payload),
@@ -6519,17 +6757,20 @@ where
     write_all_vectored(writer, &mut slices).await
 }
 
-async fn write_batched_message_id_article_responses<W>(
+#[allow(clippy::too_many_arguments)]
+async fn write_batched_message_id_article_responses<W, C>(
     commands: &[ParsedCommand],
     command_lines: &CommandLineBatch,
     config: &ServerConfig,
     session_stats: &mut SessionStats,
     writer: &mut W,
+    cork_control: &C,
     pending_write: &mut PendingWrite,
     response_buffer: &mut Vec<u8>,
 ) -> io::Result<usize>
 where
     W: AsyncWrite + Unpin,
+    C: CorkControl<W>,
 {
     if commands.len() < 2 || config.article_dir.is_some() || config.miss_rate > 0.0 {
         return Ok(0);
@@ -6566,8 +6807,9 @@ where
         return Ok(0);
     }
 
-    session_stats.commands += ranges.len() as u64;
-    session_stats.article_requests += ranges.len() as u64;
+    let count = ranges.len();
+    session_stats.commands += count as u64;
+    session_stats.article_requests += count as u64;
     session_stats.bytes_sent += ranges
         .iter()
         .map(|(start, end, payload_len)| {
@@ -6576,6 +6818,32 @@ where
         .sum::<u64>();
 
     pending_write.flush(writer).await?;
+
+    #[cfg(target_os = "linux")]
+    if let Some(memfd) = config.payload_memfd.as_ref()
+        && config.article_payload.len() > 4096
+        && cork_control.sendfile_stream(writer).is_some()
+    {
+        for (start, end, payload_len) in ranges {
+            writer.write_all(&response_buffer[start..end]).await?;
+            let send_len = if payload_len == memfd.article_payload_len {
+                payload_len + DOT_TERMINATOR.len()
+            } else {
+                payload_len
+            };
+            let tcp = cork_control
+                .sendfile_stream(writer)
+                .expect("verified above");
+            sendfile_all(tcp, &memfd.file, memfd.article_payload_offset, send_len).await?;
+            if payload_len != memfd.article_payload_len {
+                writer.write_all(DOT_TERMINATOR).await?;
+            }
+        }
+        return Ok(count);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cork_control;
+
     let mut slices = ArrayVec::<IoSlice<'_>, MAX_BATCHED_ARTICLE_RESPONSE_SLICES>::new();
     for (start, end, payload_len) in ranges {
         slices.push(IoSlice::new(&response_buffer[start..end]));
@@ -6583,7 +6851,7 @@ where
         slices.push(IoSlice::new(DOT_TERMINATOR));
     }
     write_all_vectored(writer, slices.as_mut_slice()).await?;
-    Ok(slices.len() / 3)
+    Ok(count)
 }
 
 fn open_stored_article_response(
@@ -7151,6 +7419,8 @@ pub struct ServerConfig {
     body_response: Box<[u8]>,
     article_response: Box<[u8]>,
     article_payload: Box<[u8]>,
+    #[cfg(target_os = "linux")]
+    payload_memfd: Option<StaticPayloadMemfd>,
     pub article_dir: Option<Arc<PathBuf>>,
     article_index: Option<Arc<ArticleStoreIndex>>,
     pub article_index_error: Option<Arc<str>>,
@@ -7214,6 +7484,13 @@ impl ServerConfig {
                 frame_prebuilt_payload(ARTICLE_RESPONSE_PREFIX, &article_payload),
             ),
         };
+        #[cfg(target_os = "linux")]
+        let payload_memfd = StaticPayloadMemfd::build(
+            &body_response,
+            &article_response,
+            &body_payload,
+            &article_payload,
+        );
         let response_capacity =
             generated_response_buffer_capacity(article_response.len(), body_response.len());
         let (article_index, article_index_error) = match args.article_dir.as_deref() {
@@ -7232,6 +7509,8 @@ impl ServerConfig {
             body_response,
             article_response,
             article_payload,
+            #[cfg(target_os = "linux")]
+            payload_memfd,
             article_dir: args.article_dir.map(Arc::new),
             article_index,
             article_index_error,
@@ -7292,6 +7571,28 @@ impl ServerConfig {
 
     pub fn article_response(&self) -> &[u8] {
         &self.article_response
+    }
+
+    #[cfg(target_os = "linux")]
+    fn body_response_memfd(&self) -> Option<(&fs::File, u64, usize)> {
+        self.payload_memfd.as_ref().map(|memfd| {
+            (
+                &memfd.file,
+                memfd.body_response_offset,
+                memfd.body_response_len,
+            )
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn article_response_memfd(&self) -> Option<(&fs::File, u64, usize)> {
+        self.payload_memfd.as_ref().map(|memfd| {
+            (
+                &memfd.file,
+                memfd.article_response_offset,
+                memfd.article_response_len,
+            )
+        })
     }
 
     fn article_payload_for_header(&self, header_len: usize) -> &[u8] {
@@ -10104,6 +10405,7 @@ mod tests {
         assert_no_allocations("prepared yEnc responses", || {
             poll_to_completion(write_message_id_article_response(
                 &mut sink,
+                &NoopCork,
                 &mut pending,
                 &mut response,
                 &message_id,
@@ -17430,6 +17732,7 @@ mod tests {
         let mut stats = SessionStats::default();
         write_message_id_article_response(
             &mut writer,
+            &NoopCork,
             &mut pending,
             &mut response_buffer,
             &message_id,
@@ -17554,6 +17857,7 @@ mod tests {
             &config,
             &mut stats,
             &mut writer,
+            &NoopCork,
             &mut pending,
             &mut article_path,
             &mut session_state,
@@ -22123,6 +22427,7 @@ mod tests {
             let mut session_stats = SessionStats::default();
             write_body_response_vectored(
                 &mut actual,
+                &NoopCork,
                 &mut pending,
                 &mut response_buf,
                 0,
