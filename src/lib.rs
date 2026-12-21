@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::tls::{TlsAcceptor, connect_client_tls};
+#[cfg(target_os = "linux")]
+use crate::tls::KtlsWriteHalf;
+use crate::tls::{ServerTlsStream, TlsAcceptor, connect_client_tls};
 use arrayvec::ArrayVec;
 use clap::{ArgAction, Parser, ValueEnum};
 use md5::{Digest, Md5};
@@ -2858,8 +2860,12 @@ impl LoadResponseReader {
             self.start = 0;
             return;
         }
-        if self.start >= self.read_buffer_bytes {
-            self.buffer.drain(..self.start);
+        let spare = self.buffer.capacity().saturating_sub(self.buffer.len());
+        let min_spare = self.read_buffer_bytes.min(MIN_LOAD_READ_SPARE_BYTES);
+        if self.start >= self.read_buffer_bytes || spare < min_spare {
+            let remaining = self.buffer.len() - self.start;
+            self.buffer.copy_within(self.start.., 0);
+            self.buffer.truncate(remaining);
             self.start = 0;
         }
     }
@@ -4121,6 +4127,29 @@ impl CorkControl<SessionWriter<tokio::net::tcp::WriteHalf<'_>>> for TcpCork {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct KtlsCork;
+
+#[cfg(target_os = "linux")]
+impl CorkControl<SessionWriter<KtlsWriteHalf<'_>>> for KtlsCork {
+    fn set_cork(&self, writer: &SessionWriter<KtlsWriteHalf<'_>>, cork: bool) -> io::Result<()> {
+        if let SessionWriter::Direct(writer) = writer {
+            SockRef::from(writer.as_tcp_stream()).set_tcp_cork(cork)?;
+        }
+        Ok(())
+    }
+
+    fn sendfile_stream<'a>(
+        &self,
+        writer: &'a SessionWriter<KtlsWriteHalf<'_>>,
+    ) -> Option<&'a TcpStream> {
+        match writer {
+            SessionWriter::Direct(writer) => Some(writer.as_tcp_stream()),
+            SessionWriter::Paced(_) => None,
+        }
+    }
+}
+
 struct NoopCork;
 
 impl<W> CorkControl<W> for NoopCork {
@@ -4161,19 +4190,37 @@ pub async fn serve_tls_session(
 ) -> io::Result<()> {
     let mut session_stats = SessionStats::default();
     let result = async {
-        let tls_stream = acceptor.accept(stream).await?;
-        let (reader, writer) = tokio::io::split(tls_stream);
-        let writer = wrap_session_writer(writer, &config);
-        serve_session_parts(
-            reader,
-            writer,
-            NoopCork,
-            peer_addr,
-            config,
-            &stats,
-            &mut session_stats,
-        )
-        .await
+        match acceptor.accept(stream).await? {
+            #[cfg(target_os = "linux")]
+            ServerTlsStream::Ktls(mut ktls) => {
+                let (reader, writer) = ktls.split();
+                let writer = wrap_session_writer(writer, &config);
+                serve_session_parts(
+                    reader,
+                    writer,
+                    KtlsCork,
+                    peer_addr,
+                    config,
+                    &stats,
+                    &mut session_stats,
+                )
+                .await
+            }
+            ServerTlsStream::Unbuffered(unbuf) => {
+                let (reader, writer) = tokio::io::split(unbuf);
+                let writer = wrap_session_writer(writer, &config);
+                serve_session_parts(
+                    reader,
+                    writer,
+                    NoopCork,
+                    peer_addr,
+                    config,
+                    &stats,
+                    &mut session_stats,
+                )
+                .await
+            }
+        }
     }
     .await;
     stats.publish_session_delta(&mut session_stats);
