@@ -49,21 +49,21 @@ pub struct TlsAcceptor {
 }
 
 impl TlsAcceptor {
-    /// Accepts a TLS connection using `UnbufferedServerConnection`, upgrading
-    /// to Linux kTLS when supported by the kernel.
+    /// Accepts a TLS connection using `UnbufferedServerConnection`, optionally
+    /// upgrading to Linux kTLS when `NNTPBENCH_KTLS=1` is set and the kernel
+    /// supports it.
     pub async fn accept(&self, stream: TcpStream) -> io::Result<ServerTlsStream> {
         let conn = UnbufferedServerConnection::new(Arc::clone(&self.config))
             .map_err(|err| io::Error::other(format!("failed to create TLS server state: {err}")))?;
         let mut tls = UnbufferedTlsStream::new(stream, conn);
         tls.complete_handshake().await?;
         #[cfg(target_os = "linux")]
-        {
-            match tls.try_into_ktls()? {
+        if ktls::ktls_env_enabled() {
+            return match tls.try_into_ktls()? {
                 Ok(ktls) => Ok(ServerTlsStream::Ktls(Box::new(ktls))),
                 Err(unbuf) => Ok(ServerTlsStream::Unbuffered(Box::new(unbuf))),
-            }
+            };
         }
-        #[cfg(not(target_os = "linux"))]
         Ok(ServerTlsStream::Unbuffered(Box::new(tls)))
     }
 }
@@ -110,8 +110,9 @@ impl ServerTlsStream {
     }
 }
 
-/// Connects a client TLS session using `UnbufferedClientConnection`, upgrading
-/// to Linux kTLS when supported by the kernel.
+/// Connects a client TLS session using `UnbufferedClientConnection`,
+/// optionally upgrading to Linux kTLS when `NNTPBENCH_KTLS=1` is set and the
+/// kernel supports it.
 pub async fn connect_client_tls(
     stream: TcpStream,
     tls: &ClientTlsConfig,
@@ -121,13 +122,12 @@ pub async fn connect_client_tls(
     let mut tls_stream = UnbufferedTlsStream::new(stream, conn);
     tls_stream.complete_handshake().await?;
     #[cfg(target_os = "linux")]
-    {
-        match tls_stream.try_into_ktls()? {
+    if ktls::ktls_env_enabled() {
+        return match tls_stream.try_into_ktls()? {
             Ok(ktls) => Ok(ClientTlsStream::Ktls(Box::new(ktls))),
             Err(unbuf) => Ok(ClientTlsStream::Unbuffered(Box::new(unbuf))),
-        }
+        };
     }
-    #[cfg(not(target_os = "linux"))]
     Ok(ClientTlsStream::Unbuffered(Box::new(tls_stream)))
 }
 
@@ -1005,6 +1005,10 @@ mod ktls {
         }
     }
 
+    pub(super) fn ktls_env_enabled() -> bool {
+        std::env::var_os("NNTPBENCH_KTLS").is_some_and(|v| !v.is_empty() && v != "0")
+    }
+
     impl<C> UnbufferedTlsStream<C>
     where
         C: UnbufferedTlsConn,
@@ -1012,10 +1016,7 @@ mod ktls {
     {
         #[cfg_attr(coverage_nightly, coverage(off))]
         pub(super) fn try_into_ktls(self) -> io::Result<Result<KtlsStream<C::Data>, Self>> {
-            if std::env::var_os("NNTPBENCH_DISABLE_KTLS").is_some()
-                || self.rx_pos < self.rx_buf.len()
-                || self.tx_pos < self.tx_len
-            {
+            if self.rx_pos < self.rx_buf.len() || self.tx_pos < self.tx_len {
                 return Ok(Err(self));
             }
 
@@ -1826,12 +1827,44 @@ mod ktls_tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
+    async fn linux_tls_defaults_to_unbuffered_when_ktls_opt_in_is_unset() {
+        if ktls::ktls_env_enabled() {
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let acceptor = build_server_tls_acceptor(addr, None, None, true)
+            .expect("build server tls")
+            .expect("server tls acceptor");
+        let client_tls = build_client_tls_config(addr, true, true, None, None)
+            .expect("build client tls")
+            .expect("client tls config");
+
+        let server_task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("accept");
+            let stream = acceptor.accept(sock).await.expect("tls accept");
+            assert!(
+                !stream.is_ktls(),
+                "expected userspace UnbufferedTlsStream by default"
+            );
+        });
+
+        let sock = TcpStream::connect(addr).await.expect("connect");
+        let client = connect_client_tls(sock, &client_tls)
+            .await
+            .expect("tls connect");
+        assert!(
+            !client.is_ktls(),
+            "expected userspace UnbufferedTlsStream by default"
+        );
+        server_task.await.expect("server join");
+    }
+
+    #[tokio::test]
     async fn linux_ktls_activates_and_transfers_roundtrip_when_ulp_available() {
         let ulps =
             std::fs::read_to_string("/proc/sys/net/ipv4/tcp_available_ulp").unwrap_or_default();
-        if !ulps.split_whitespace().any(|ulp| ulp == "tls")
-            || std::env::var_os("NNTPBENCH_DISABLE_KTLS").is_some()
-        {
+        if !ulps.split_whitespace().any(|ulp| ulp == "tls") {
             return;
         }
 
@@ -1849,11 +1882,15 @@ mod ktls_tests {
 
         let server_task = tokio::spawn(async move {
             let (sock, _) = listener.accept().await.expect("accept");
-            let stream = acceptor.accept(sock).await.expect("tls accept");
-            assert!(stream.is_ktls(), "expected server kTLS offload");
-            let ServerTlsStream::Ktls(mut ktls) = stream else {
-                unreachable!();
-            };
+            let conn = UnbufferedServerConnection::new(Arc::clone(&acceptor.config))
+                .expect("server state");
+            let mut tls = UnbufferedTlsStream::new(sock, conn);
+            tls.complete_handshake().await.expect("server handshake");
+            let mut ktls = tls
+                .try_into_ktls()
+                .expect("server ktls io")
+                .ok()
+                .expect("expected server kTLS offload");
             let (mut reader, mut writer) = ktls.split();
             let mut req = [0_u8; 4];
             reader.read_exact(&mut req).await.expect("read ping");
@@ -1865,10 +1902,16 @@ mod ktls_tests {
         });
 
         let sock = TcpStream::connect(addr).await.expect("connect");
-        let mut client = connect_client_tls(sock, &client_tls)
-            .await
-            .expect("tls connect");
-        assert!(client.is_ktls(), "expected client kTLS offload");
+        let conn =
+            UnbufferedClientConnection::new(Arc::clone(&client_tls.config), client_tls.server_name)
+                .expect("client state");
+        let mut tls = UnbufferedTlsStream::new(sock, conn);
+        tls.complete_handshake().await.expect("client handshake");
+        let mut client = tls
+            .try_into_ktls()
+            .expect("client ktls io")
+            .ok()
+            .expect("expected client kTLS offload");
         client.write_all(b"PING").await.expect("write ping");
         let mut received = Vec::new();
         client
