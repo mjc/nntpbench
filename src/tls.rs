@@ -1,20 +1,721 @@
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{ClientConnectionData, UnbufferedClientConnection};
 use rustls::crypto::{
     CryptoProvider, WebPkiSupportedAlgorithms, ring as ring_provider, verify_tls12_signature,
     verify_tls13_signature,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::server::{ServerConnectionData, UnbufferedServerConnection};
+use rustls::unbuffered::{
+    ConnectionState, EncodeError, EncodeTlsData, EncryptError, InsufficientSizeError,
+    UnbufferedStatus, WriteTraffic,
+};
 use rustls::{
     ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, ServerConfig,
     SignatureScheme,
 };
-use tokio_rustls::TlsAcceptor;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+
+const TLS_RX_CAPACITY: usize = 256 * 1024;
+const TLS_TX_CAPACITY: usize = 256 * 1024;
+const MAX_TLS_PLAINTEXT_RECORD: usize = 16 * 1024;
+const MAX_TLS_RECORD_OVERHEAD: usize = 64;
+const MAX_HANDSHAKE_RX_BYTES: usize = 128 * 1024;
+const RX_COMPACT_HEADROOM: usize = 32 * 1024;
+
+/// Pure-Rust (`rustls::unbuffered`) server TLS acceptor.
+#[derive(Debug, Clone)]
+pub struct TlsAcceptor {
+    config: Arc<ServerConfig>,
+}
+
+impl TlsAcceptor {
+    /// Accepts a TLS connection using `UnbufferedServerConnection`.
+    pub async fn accept(&self, stream: TcpStream) -> io::Result<ServerTlsStream> {
+        let conn = UnbufferedServerConnection::new(Arc::clone(&self.config))
+            .map_err(|err| io::Error::other(format!("failed to create TLS server state: {err}")))?;
+        let mut tls = UnbufferedTlsStream::new(stream, conn);
+        tls.complete_handshake().await?;
+        Ok(tls)
+    }
+}
+
+/// Pure-Rust (`rustls::unbuffered`) client TLS stream.
+pub type ClientTlsStream = UnbufferedTlsStream<UnbufferedClientConnection>;
+
+/// Pure-Rust (`rustls::unbuffered`) server TLS stream.
+pub type ServerTlsStream = UnbufferedTlsStream<UnbufferedServerConnection>;
+
+/// Connects a client TLS session using `UnbufferedClientConnection`.
+pub async fn connect_client_tls(
+    stream: TcpStream,
+    tls: &ClientTlsConfig,
+) -> io::Result<ClientTlsStream> {
+    let conn = UnbufferedClientConnection::new(Arc::clone(&tls.config), tls.server_name.clone())
+        .map_err(|err| io::Error::other(format!("failed to create TLS client state: {err}")))?;
+    let mut tls_stream = UnbufferedTlsStream::new(stream, conn);
+    tls_stream.complete_handshake().await?;
+    Ok(tls_stream)
+}
+
+pub trait UnbufferedTlsConn {
+    type Data;
+
+    fn process_records<'c, 'i>(
+        &'c mut self,
+        incoming_tls: &'i mut [u8],
+    ) -> UnbufferedStatus<'c, 'i, Self::Data>;
+}
+
+impl UnbufferedTlsConn for UnbufferedClientConnection {
+    type Data = ClientConnectionData;
+
+    fn process_records<'c, 'i>(
+        &'c mut self,
+        incoming_tls: &'i mut [u8],
+    ) -> UnbufferedStatus<'c, 'i, Self::Data> {
+        self.process_tls_records(incoming_tls)
+    }
+}
+
+impl UnbufferedTlsConn for UnbufferedServerConnection {
+    type Data = ServerConnectionData;
+
+    fn process_records<'c, 'i>(
+        &'c mut self,
+        incoming_tls: &'i mut [u8],
+    ) -> UnbufferedStatus<'c, 'i, Self::Data> {
+        self.process_tls_records(incoming_tls)
+    }
+}
+
+/// Pure-Rust TLS stream backed by `rustls::unbuffered` with bulk 256 KiB I/O
+/// buffers so ciphertext reads and encrypted writes avoid `DeframerVecBuffer`
+/// resizing and per-record heap churn.
+pub struct UnbufferedTlsStream<C> {
+    io: TcpStream,
+    conn: C,
+    rx_buf: Vec<u8>,
+    rx_pos: usize,
+    plain_buf: Vec<u8>,
+    plain_pos: usize,
+    tx_buf: Vec<u8>,
+    tx_pos: usize,
+    peer_closed: bool,
+    sent_close_notify: bool,
+}
+
+impl<C: UnbufferedTlsConn> UnbufferedTlsStream<C> {
+    fn new(io: TcpStream, conn: C) -> Self {
+        Self {
+            io,
+            conn,
+            rx_buf: Vec::with_capacity(TLS_RX_CAPACITY),
+            rx_pos: 0,
+            plain_buf: Vec::new(),
+            plain_pos: 0,
+            tx_buf: Vec::with_capacity(TLS_TX_CAPACITY + MAX_TLS_RECORD_OVERHEAD),
+            tx_pos: 0,
+            peer_closed: false,
+            sent_close_notify: false,
+        }
+    }
+
+    fn advance_rx(&mut self, discard: usize) {
+        self.rx_pos = (self.rx_pos + discard).min(self.rx_buf.len());
+        if self.rx_pos == self.rx_buf.len() {
+            self.rx_buf.clear();
+            self.rx_pos = 0;
+        }
+    }
+
+    fn compact_rx_if_needed(&mut self) {
+        if self.rx_pos == 0 {
+            return;
+        }
+        if self.rx_pos >= self.rx_buf.len() {
+            self.rx_buf.clear();
+            self.rx_pos = 0;
+            return;
+        }
+        if self.rx_buf.capacity().saturating_sub(self.rx_buf.len()) < RX_COMPACT_HEADROOM {
+            let remaining = self.rx_buf.len() - self.rx_pos;
+            self.rx_buf.copy_within(self.rx_pos.., 0);
+            self.rx_buf.truncate(remaining);
+            self.rx_pos = 0;
+        }
+    }
+
+    fn copy_plain_into(&mut self, dst: &mut ReadBuf<'_>) -> usize {
+        let available = self.plain_buf.len().saturating_sub(self.plain_pos);
+        if available == 0 || dst.remaining() == 0 {
+            return 0;
+        }
+        let n = available.min(dst.remaining());
+        dst.put_slice(&self.plain_buf[self.plain_pos..self.plain_pos + n]);
+        self.plain_pos += n;
+        if self.plain_pos >= self.plain_buf.len() {
+            self.plain_buf.clear();
+            self.plain_pos = 0;
+        }
+        n
+    }
+
+    fn poll_flush_tx(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.tx_pos < self.tx_buf.len() {
+            match Pin::new(&mut self.io).poll_write(cx, &self.tx_buf[self.tx_pos..]) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "TLS socket closed during write",
+                    )));
+                }
+                Poll::Ready(Ok(written)) => {
+                    self.tx_pos += written;
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.tx_buf.clear();
+        self.tx_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+
+    fn try_write_tx_once(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        while self.tx_pos < self.tx_buf.len() {
+            match Pin::new(&mut self.io).poll_write(cx, &self.tx_buf[self.tx_pos..]) {
+                Poll::Ready(Ok(0)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "TLS socket closed during write",
+                    ));
+                }
+                Poll::Ready(Ok(written)) => {
+                    self.tx_pos += written;
+                }
+                Poll::Ready(Err(err)) => return Err(err),
+                Poll::Pending => return Ok(()),
+            }
+        }
+        self.tx_buf.clear();
+        self.tx_pos = 0;
+        Ok(())
+    }
+
+    async fn flush_tx_async(&mut self) -> io::Result<()> {
+        if self.tx_pos < self.tx_buf.len() {
+            self.io.write_all(&self.tx_buf[self.tx_pos..]).await?;
+            self.tx_buf.clear();
+            self.tx_pos = 0;
+        }
+        Ok(())
+    }
+
+    async fn complete_handshake(&mut self) -> io::Result<()> {
+        loop {
+            let mut need_transmit = false;
+            let mut need_read = false;
+            let mut handshake_done = false;
+
+            let discard = {
+                let UnbufferedStatus { discard, state } =
+                    self.conn.process_records(&mut self.rx_buf[self.rx_pos..]);
+                let mut total_discard = discard;
+                match state {
+                    Ok(ConnectionState::EncodeTlsData(mut enc)) => {
+                        encode_into_vec(&mut enc, &mut self.tx_buf)?;
+                    }
+                    Ok(ConnectionState::TransmitTlsData(_)) => {
+                        need_transmit = true;
+                    }
+                    Ok(ConnectionState::BlockedHandshake) => {
+                        need_read = true;
+                    }
+                    Ok(ConnectionState::WriteTraffic(_)) => {
+                        handshake_done = true;
+                    }
+                    Ok(ConnectionState::ReadTraffic(mut traffic)) => {
+                        while let Some(record) = traffic.next_record() {
+                            let record = record
+                                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                            total_discard += record.discard;
+                            self.plain_buf.extend_from_slice(record.payload);
+                        }
+                        handshake_done = true;
+                    }
+                    Ok(ConnectionState::PeerClosed | ConnectionState::Closed) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "TLS peer closed during handshake",
+                        ));
+                    }
+                    Ok(ConnectionState::ReadEarlyData(_)) => {
+                        need_read = true;
+                    }
+                    Err(err) => {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, err));
+                    }
+                    Ok(_) => {
+                        return Err(io::Error::other("unsupported TLS handshake state"));
+                    }
+                }
+                total_discard
+            };
+            self.advance_rx(discard);
+
+            if need_transmit {
+                self.flush_tx_async().await?;
+                let UnbufferedStatus { discard, state } =
+                    self.conn.process_records(&mut self.rx_buf[self.rx_pos..]);
+                if let Ok(ConnectionState::TransmitTlsData(tx)) = state {
+                    tx.done();
+                }
+                self.advance_rx(discard);
+                continue;
+            }
+
+            if handshake_done {
+                self.flush_tx_async().await?;
+                return Ok(());
+            }
+
+            if need_read {
+                self.flush_tx_async().await?;
+                self.compact_rx_if_needed();
+                if self.rx_buf.len() >= MAX_HANDSHAKE_RX_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "TLS handshake record exceeded maximum buffer size",
+                    ));
+                }
+                let room = (MAX_HANDSHAKE_RX_BYTES - self.rx_buf.len()).min(TLS_RX_CAPACITY);
+                if self.rx_buf.capacity() - self.rx_buf.len() < room.min(16 * 1024) {
+                    self.rx_buf.reserve(room.min(64 * 1024));
+                }
+                let read = self.io.read_buf(&mut self.rx_buf).await?;
+                if read == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "TLS peer closed before completing handshake",
+                    ));
+                }
+            }
+        }
+    }
+
+    fn poll_read_socket_into_rx(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        self.compact_rx_if_needed();
+        if self.rx_buf.capacity() == self.rx_buf.len() {
+            self.rx_buf.reserve(32 * 1024);
+        }
+        let old_len = self.rx_buf.len();
+        let max_read = self.rx_buf.capacity() - old_len;
+        let mut read_buf = ReadBuf::uninit(&mut self.rx_buf.spare_capacity_mut()[..max_read]);
+        match Pin::new(&mut self.io).poll_read(cx, &mut read_buf) {
+            Poll::Ready(Ok(())) => {
+                let n = read_buf.filled().len();
+                // SAFETY: `poll_read` initialized exactly `n` bytes into spare capacity.
+                unsafe {
+                    self.rx_buf.set_len(old_len + n);
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+fn encode_into_vec<Data>(enc: &mut EncodeTlsData<'_, Data>, dst: &mut Vec<u8>) -> io::Result<()> {
+    let base = dst.len();
+    dst.resize(base + 4096, 0);
+    match enc.encode(&mut dst[base..]) {
+        Ok(written) => {
+            dst.truncate(base + written);
+            Ok(())
+        }
+        Err(EncodeError::InsufficientSize(InsufficientSizeError { required_size })) => {
+            dst.resize(base + required_size, 0);
+            let written = enc
+                .encode(&mut dst[base..])
+                .map_err(|err| io::Error::other(format!("TLS encode failed: {err}")))?;
+            dst.truncate(base + written);
+            Ok(())
+        }
+        Err(err) => {
+            dst.truncate(base);
+            Err(io::Error::other(format!("TLS encode failed: {err}")))
+        }
+    }
+}
+
+fn encrypt_into_vec<Data>(
+    wt: &mut WriteTraffic<'_, Data>,
+    plaintext: &[u8],
+    dst: &mut Vec<u8>,
+) -> io::Result<()> {
+    let base = dst.len();
+    dst.resize(base + plaintext.len() + MAX_TLS_RECORD_OVERHEAD, 0);
+    match wt.encrypt(plaintext, &mut dst[base..]) {
+        Ok(written) => {
+            dst.truncate(base + written);
+            Ok(())
+        }
+        Err(EncryptError::InsufficientSize(InsufficientSizeError { required_size })) => {
+            dst.resize(base + required_size, 0);
+            let written = wt
+                .encrypt(plaintext, &mut dst[base..])
+                .map_err(|err| io::Error::other(format!("TLS encrypt failed: {err}")))?;
+            dst.truncate(base + written);
+            Ok(())
+        }
+        Err(err) => {
+            dst.truncate(base);
+            Err(io::Error::other(format!("TLS encrypt failed: {err}")))
+        }
+    }
+}
+
+fn queue_close_notify_into_vec<Data>(
+    wt: &mut WriteTraffic<'_, Data>,
+    dst: &mut Vec<u8>,
+) -> io::Result<()> {
+    let base = dst.len();
+    dst.resize(base + 128, 0);
+    match wt.queue_close_notify(&mut dst[base..]) {
+        Ok(written) => {
+            dst.truncate(base + written);
+            Ok(())
+        }
+        Err(EncryptError::InsufficientSize(InsufficientSizeError { required_size })) => {
+            dst.resize(base + required_size, 0);
+            let written = wt
+                .queue_close_notify(&mut dst[base..])
+                .map_err(|err| io::Error::other(format!("TLS close_notify failed: {err}")))?;
+            dst.truncate(base + written);
+            Ok(())
+        }
+        Err(err) => {
+            dst.truncate(base);
+            Err(io::Error::other(format!("TLS close_notify failed: {err}")))
+        }
+    }
+}
+
+impl<C: UnbufferedTlsConn + Unpin> AsyncRead for UnbufferedTlsStream<C> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        dst: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.tx_pos < this.tx_buf.len()
+            && let Poll::Ready(Err(err)) = this.poll_flush_tx(cx)
+        {
+            return Poll::Ready(Err(err));
+        }
+        if dst.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if this.copy_plain_into(dst) > 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        let start_filled = dst.filled().len();
+        loop {
+            let mut need_transmit = false;
+            let mut need_socket_read = false;
+            let mut eof = false;
+
+            let discard = {
+                let UnbufferedStatus { discard, state } =
+                    this.conn.process_records(&mut this.rx_buf[this.rx_pos..]);
+                let mut total_discard = discard;
+                match state {
+                    Ok(ConnectionState::ReadTraffic(mut traffic)) => {
+                        while let Some(record) = traffic.next_record() {
+                            let record = match record {
+                                Ok(record) => record,
+                                Err(err) => {
+                                    this.advance_rx(total_discard);
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        err,
+                                    )));
+                                }
+                            };
+                            total_discard += record.discard;
+                            let payload = record.payload;
+                            let direct = payload.len().min(dst.remaining());
+                            if direct > 0 {
+                                dst.put_slice(&payload[..direct]);
+                            }
+                            if direct < payload.len() {
+                                this.plain_buf.extend_from_slice(&payload[direct..]);
+                            }
+                        }
+                    }
+                    Ok(ConnectionState::EncodeTlsData(mut enc)) => {
+                        if let Err(err) = encode_into_vec(&mut enc, &mut this.tx_buf) {
+                            this.advance_rx(total_discard);
+                            return Poll::Ready(Err(err));
+                        }
+                    }
+                    Ok(ConnectionState::TransmitTlsData(_)) => {
+                        need_transmit = true;
+                    }
+                    Ok(ConnectionState::PeerClosed | ConnectionState::Closed) => {
+                        this.peer_closed = true;
+                        eof = true;
+                    }
+                    Ok(
+                        ConnectionState::WriteTraffic(_)
+                        | ConnectionState::BlockedHandshake
+                        | ConnectionState::ReadEarlyData(_),
+                    ) => {
+                        need_socket_read = true;
+                    }
+                    Err(err) => {
+                        this.advance_rx(total_discard);
+                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
+                    }
+                    Ok(_) => {
+                        this.advance_rx(total_discard);
+                        return Poll::Ready(Err(io::Error::other("unsupported TLS read state")));
+                    }
+                }
+                total_discard
+            };
+            this.advance_rx(discard);
+
+            if need_transmit {
+                match this.poll_flush_tx(cx) {
+                    Poll::Ready(Ok(())) => {
+                        let UnbufferedStatus { discard, state } =
+                            this.conn.process_records(&mut this.rx_buf[this.rx_pos..]);
+                        if let Ok(ConnectionState::TransmitTlsData(tx)) = state {
+                            tx.done();
+                        }
+                        this.advance_rx(discard);
+                        continue;
+                    }
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => {
+                        if dst.filled().len() > start_filled {
+                            return Poll::Ready(Ok(()));
+                        }
+                        return Poll::Pending;
+                    }
+                }
+            }
+
+            if dst.filled().len() > start_filled {
+                return Poll::Ready(Ok(()));
+            }
+            if eof || this.peer_closed {
+                return Poll::Ready(Ok(()));
+            }
+
+            if need_socket_read {
+                match this.poll_read_socket_into_rx(cx) {
+                    Poll::Ready(Ok(0)) => {
+                        if this.rx_pos >= this.rx_buf.len() {
+                            this.peer_closed = true;
+                            return Poll::Ready(Ok(()));
+                        }
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "TLS peer closed mid-record",
+                        )));
+                    }
+                    Poll::Ready(Ok(_)) => continue,
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+        }
+    }
+}
+
+impl<C: UnbufferedTlsConn + Unpin> UnbufferedTlsStream<C> {
+    fn poll_write_slices(
+        &mut self,
+        cx: &mut Context<'_>,
+        slices: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        if self.tx_pos < self.tx_buf.len() {
+            match self.poll_flush_tx(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+
+        let total_input: usize = slices.iter().map(|s| s.len()).sum();
+        if total_input == 0 {
+            return Poll::Ready(Ok(0));
+        }
+
+        loop {
+            let mut need_transmit = false;
+            let mut encrypted_plaintext = 0_usize;
+
+            let discard = {
+                let UnbufferedStatus { discard, state } = self.conn.process_records(&mut []);
+                let mut total_discard = discard;
+                match state {
+                    Ok(ConnectionState::WriteTraffic(mut wt)) => {
+                        let mut budget = TLS_TX_CAPACITY;
+                        for slice in slices {
+                            let mut bytes: &[u8] = slice;
+                            while !bytes.is_empty() && budget > 0 {
+                                let take = bytes.len().min(MAX_TLS_PLAINTEXT_RECORD).min(budget);
+                                if let Err(err) =
+                                    encrypt_into_vec(&mut wt, &bytes[..take], &mut self.tx_buf)
+                                {
+                                    return Poll::Ready(Err(err));
+                                }
+                                bytes = &bytes[take..];
+                                encrypted_plaintext += take;
+                                budget -= take;
+                            }
+                            if budget == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(ConnectionState::ReadTraffic(mut traffic)) => {
+                        while let Some(record) = traffic.next_record() {
+                            let record = match record {
+                                Ok(record) => record,
+                                Err(err) => {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        err,
+                                    )));
+                                }
+                            };
+                            total_discard += record.discard;
+                            self.plain_buf.extend_from_slice(record.payload);
+                        }
+                    }
+                    Ok(ConnectionState::EncodeTlsData(mut enc)) => {
+                        if let Err(err) = encode_into_vec(&mut enc, &mut self.tx_buf) {
+                            return Poll::Ready(Err(err));
+                        }
+                    }
+                    Ok(ConnectionState::TransmitTlsData(_)) => {
+                        need_transmit = true;
+                    }
+                    Ok(ConnectionState::Closed) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "TLS connection is closed",
+                        )));
+                    }
+                    Ok(ConnectionState::PeerClosed) => {
+                        self.peer_closed = true;
+                    }
+                    Ok(ConnectionState::BlockedHandshake | ConnectionState::ReadEarlyData(_)) => {
+                        return Poll::Ready(Err(io::Error::other(
+                            "TLS handshake incomplete during write",
+                        )));
+                    }
+                    Err(err) => {
+                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
+                    }
+                    Ok(_) => {
+                        return Poll::Ready(Err(io::Error::other("unsupported TLS write state")));
+                    }
+                }
+                total_discard
+            };
+            debug_assert_eq!(discard, 0);
+
+            if need_transmit {
+                match self.poll_flush_tx(cx) {
+                    Poll::Ready(Ok(())) => {
+                        let UnbufferedStatus { state, .. } = self.conn.process_records(&mut []);
+                        if let Ok(ConnectionState::TransmitTlsData(tx)) = state {
+                            tx.done();
+                        }
+                        continue;
+                    }
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+
+            if encrypted_plaintext > 0 {
+                if let Err(err) = self.try_write_tx_once(cx) {
+                    return Poll::Ready(Err(err));
+                }
+                return Poll::Ready(Ok(encrypted_plaintext));
+            }
+        }
+    }
+}
+
+impl<C: UnbufferedTlsConn + Unpin> AsyncWrite for UnbufferedTlsStream<C> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let slice = [IoSlice::new(buf)];
+        self.get_mut().poll_write_slices(cx, &slice)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut().poll_write_slices(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        match this.poll_flush_tx(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut this.io).poll_flush(cx),
+            other => other,
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if !this.sent_close_notify {
+            match this.poll_flush_tx(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
+            }
+            let UnbufferedStatus { state, .. } = this.conn.process_records(&mut []);
+            if let Ok(ConnectionState::WriteTraffic(mut wt)) = state {
+                let _ = queue_close_notify_into_vec(&mut wt, &mut this.tx_buf);
+            }
+            this.sent_close_notify = true;
+        }
+        match this.poll_flush_tx(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut this.io).poll_shutdown(cx),
+            other => other,
+        }
+    }
+}
 
 /// Validated client TLS configuration shared across connections.
 #[derive(Debug, Clone)]
@@ -70,7 +771,9 @@ pub fn build_server_tls_acceptor(
             )
         })?;
 
-    Ok(Some(TlsAcceptor::from(Arc::new(config))))
+    Ok(Some(TlsAcceptor {
+        config: Arc::new(config),
+    }))
 }
 
 /// Validates client TLS flags before opening any network sockets.

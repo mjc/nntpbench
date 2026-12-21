@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::tls::{TlsAcceptor, connect_client_tls};
 use arrayvec::ArrayVec;
 use clap::{ArgAction, Parser, ValueEnum};
 use md5::{Digest, Md5};
@@ -29,7 +30,6 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time;
-use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::terminator::{
     BoundedResponseLineStatus, DOT_TERMINATOR, ResponseLineStatus, append_dot_terminator,
@@ -2112,8 +2112,7 @@ impl LoadSession {
                     self.socket_send_buffer,
                 )
                 .await?;
-                let connector = TlsConnector::from(tls.config);
-                let mut stream = connector.connect(tls.server_name, socket).await?;
+                let mut stream = connect_client_tls(socket, &tls).await?;
                 read_greeting(&mut stream).await?;
                 Ok::<_, io::Error>(stream)
             })

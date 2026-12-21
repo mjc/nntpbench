@@ -9,11 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
+use crate::tls::connect_client_tls;
 use bytes::{BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio_rustls::TlsConnector;
 
 use crate::protocol::response_receiver::{self, BufferedResponseReceiver};
 pub use crate::protocol::response_receiver::{
@@ -1026,8 +1026,7 @@ impl ClientConnection {
             options.socket_send_buffer,
         )
         .await?;
-        let connector = TlsConnector::from(tls.config);
-        let mut stream = connector.connect(tls.server_name, socket).await?;
+        let mut stream = connect_client_tls(socket, &tls).await?;
         crate::read_greeting(&mut stream).await?;
         let (reader, writer) = tokio::io::split(stream);
         Ok(Self::from_split(reader, writer, options))
