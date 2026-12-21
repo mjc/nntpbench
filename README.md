@@ -105,11 +105,10 @@ fragmentation/ownership tests in the normal Rust test suite.
 
 ## Profiling
 
-Install Hot Lap 0.1.0 (from crates.io for CPU/memory/latency/off-CPU, or from
-Git with `--features tokio-console` for Tokio task captures):
+Install Hot Lap:
 
 ```bash
-cargo install --git https://github.com/mjc/hotlap --locked --features tokio-console hotlap
+cargo install --git https://github.com/mjc/hotlap --locked hotlap
 ```
 
 The profiling scripts use `cargo hotlap` and save timestamped captures beneath
@@ -126,20 +125,14 @@ hotlap analyze target/profiling/hotlap/<capture> summary --json
 hotlap analyze target/profiling/hotlap/<capture> top --self --limit 10 --json
 ```
 
-`profile-latency.sh async` collects Tokio task data when built with the
-`tokio-console` feature and `RUSTFLAGS="--cfg tokio_unstable"`. Hot Lap sets
-`TOKIO_CONSOLE_BIND` automatically for launched captures; set
-`NNTPBENCH_TOKIO_CONSOLE=1` to start the console subscriber manually. Hot Lap
-sets `HOTLAP_STITCH_LOG` for stitched macOS CPU captures when requested;
-the `hotlap-tokio` Cargo feature and the same `tokio_unstable` cfg are required.
+`profile-latency.sh async` builds with the optional `hotlap-tokio` feature and
+`RUSTFLAGS="--cfg tokio_unstable"`. When `HOTLAP_STITCH_LOG` is set (either
+directly or by Hot Lap during stitched captures), `nntpbench` records compact
+`HSTL` v1 binary Tokio task poll intervals and flushes them cleanly on exit.
 
-For example, start the instrumented server with:
+For example, record a task stitch log directly with:
 
 ```bash
-RUSTFLAGS="--cfg tokio_unstable" cargo run --profile profiling \
-  --features tokio-console,hotlap-tokio -- server --listen 127.0.0.1:1199
+RUSTFLAGS="--cfg tokio_unstable" HOTLAP_STITCH_LOG=target/profiling/hotlap/task-stitch.hstl \
+  cargo run --profile profiling --features hotlap-tokio -- server --listen 127.0.0.1:1199
 ```
-
-Then profile task activity using `hotlap async --async-backend tokio-console`
-or, on macOS, collect worker threads and task stitching together with
-`hotlap async --with-os-threads`.

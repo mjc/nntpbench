@@ -44,11 +44,10 @@ fi
 export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native -C force-frame-pointers=yes}"
 CARGO_HOTLAP=(cargo hotlap --profile profiling)
 if [[ "$MODE" == "async" ]]; then
-    export NNTPBENCH_TOKIO_CONSOLE=1
     if [[ "$RUSTFLAGS" != *"tokio_unstable"* ]]; then
         export RUSTFLAGS="$RUSTFLAGS --cfg tokio_unstable"
     fi
-    CARGO_HOTLAP+=(--features tokio-console,hotlap-tokio async --async-backend tokio-console)
+    CARGO_HOTLAP+=(--features hotlap-tokio async)
 else
     CARGO_HOTLAP+=("$MODE")
 fi

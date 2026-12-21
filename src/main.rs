@@ -41,8 +41,10 @@ impl Drop for HotlapFlushGuard {
 
 fn flush_hotlap_tokio() {
     #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
-    if let Some(Some(recorder)) = HOTLAP_TOKIO_RECORDER.get() {
-        recorder.flush();
+    if let Some(Some(recorder)) = HOTLAP_TOKIO_RECORDER.get()
+        && let Err(error) = recorder.flush()
+    {
+        eprintln!("cannot flush hotlap-tokio recorder: {error}");
     }
 }
 
@@ -77,13 +79,6 @@ fn build_runtime(threads: usize) -> io::Result<Runtime> {
             eprintln!("cannot request benchmark worker QoS: {error}");
         }
     });
-
-    #[cfg(feature = "tokio-console")]
-    if std::env::var_os("TOKIO_CONSOLE_BIND").is_some()
-        || std::env::var_os("NNTPBENCH_TOKIO_CONSOLE").is_some_and(|value| value != "0")
-    {
-        console_subscriber::init();
-    }
 
     #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
     if let Some(recorder) =
